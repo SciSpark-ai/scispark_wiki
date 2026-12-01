@@ -94,7 +94,27 @@ process.on('message', async message => {
     }
     await manager.initialize(policy, undefined, false)
     if (done || termination !== 'exited' || !process.connected) return void finish()
-    const wrapped = await manager.wrapWithSandboxArgv(request.command, '/bin/sh', undefined, undefined, request.cwd, { commandId: request.id })
+    let wrapConfig
+    if (process.platform === 'linux') {
+      const bridgeSockets = [...new Set([
+        manager.getLinuxHttpSocketPath?.(),
+        manager.getLinuxSocksSocketPath?.(),
+      ].filter(Boolean))]
+      if (bridgeSockets.length > 0) {
+        // denyRead: ['/'] mounts --tmpfs /tmp after bwrap's earlier --bind of
+        // the supervisor's Unix bridge socket(s), hiding them from in-sandbox
+        // socat. Restore only those exact bridge socket file(s) (AF_UNIX
+        // connect(2) requires write permission on Linux); seccomp still blocks
+        // user AF_UNIX sockets once socat has started.
+        wrapConfig = {
+          filesystem: {
+            ...policy.filesystem,
+            allowWrite: [...new Set([...policy.filesystem.allowWrite, ...bridgeSockets])],
+          },
+        }
+      }
+    }
+    const wrapped = await manager.wrapWithSandboxArgv(request.command, '/bin/sh', wrapConfig, undefined, request.cwd, { commandId: request.id })
     if (done || termination !== 'exited' || !process.connected) return void finish()
     // Only the runtime-required quoted shell is used; there is no shell:true.
     // Published POSIX wrappers are single commands; exec preserves direct
