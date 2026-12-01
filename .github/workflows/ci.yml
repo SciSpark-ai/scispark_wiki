@@ -103,7 +103,11 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap socat ripgrep perl
+        run: |
+          sudo apt-get update && sudo apt-get install -y bubblewrap socat ripgrep perl
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - name: Probe real worker and retain unavailable evidence
         run: npx vitest run src/lib/extensions/__tests__/sandbox-platform.test.ts --reporter=verbose --silent=false
         env:
