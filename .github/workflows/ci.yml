@@ -108,6 +108,9 @@ jobs:
           if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
+          if [ -f /etc/apparmor.d/bwrap-userns-restrict ]; then
+            sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict || true
+          fi
       - name: Probe real worker and retain unavailable evidence
         run: npx vitest run src/lib/extensions/__tests__/sandbox-platform.test.ts --reporter=verbose --silent=false
         env:
