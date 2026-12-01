@@ -22,12 +22,21 @@ import { LoadingState } from "@/components/ui/LoadingState"
 import { OverviewStrip } from "@/components/trending/OverviewStrip"
 import { TrendingWorkspace } from "@/components/trending/TrendingWorkspace"
 import { StickyPageTop } from "@/components/ui/StickyPageTop"
+import { listToolsRemote, updateToolVersionRemote } from "@/lib/extensions/client"
+import { toolKey } from "@/lib/extensions/contracts"
 
 type State =
   | { status: "loading" }
+  | { status: "disabled" } // scispark.builtin:trending is off on this profile
   | { status: "empty" } // no tracked fields
   | { status: "ready"; dashboard: TrendingBoard }
   | { status: "error"; message: string }
+
+const TRENDING_TOOL_KEY = toolKey({ packageId: "scispark.builtin", skillId: "trending" })
+
+function isDisabledToolMessage(message: string): boolean {
+  return /\bnot enabled\b|Add it from Tools/i.test(message)
+}
 
 function formatUpdated(iso: string): string {
   try {
@@ -40,6 +49,8 @@ function formatUpdated(iso: string): string {
 export default function TrendingPage() {
   const [state, setState] = useState<State>({ status: "loading" })
   const [refreshing, setRefreshing] = useState(false)
+  const [enablingTool, setEnablingTool] = useState(false)
+  const [enableError, setEnableError] = useState<string | null>(null)
   // Refresh outcome is tracked separately from `state` so a failed refresh
   // never wipes an already-displayed dashboard (see FeedRefreshBar/page.tsx
   // precedent: refresh errors stay local, old content remains visible with a
@@ -113,6 +124,11 @@ export default function TrendingPage() {
         } catch (err) {
           if (mountedRef.current && refreshGenRef.current === gen) {
             const message = err instanceof Error ? err.message : String(err)
+            if (isDisabledToolMessage(message)) {
+              setState({ status: "disabled" })
+              setRefreshError(null)
+              break
+            }
             // If a dashboard is already on screen, keep it visible and surface the
             // failure inline near the Refresh button instead of clobbering the
             // ready state. Only fall back to the full-page error state when there
@@ -139,12 +155,42 @@ export default function TrendingPage() {
 
   const refresh = useCallback(() => runRefresh(), [runRefresh])
 
+  const enableTrending = useCallback(async () => {
+    setEnablingTool(true)
+    setEnableError(null)
+    try {
+      await updateToolVersionRemote(TRENDING_TOOL_KEY, {
+        action: "enable",
+        operationId: crypto.randomUUID(),
+        enabled: true,
+      })
+      if (!mountedRef.current) return
+      setState({ status: "loading" })
+      await runRefresh()
+    } catch (err) {
+      if (mountedRef.current) {
+        setEnableError(err instanceof Error ? err.message : "Could not enable Trending.")
+      }
+    } finally {
+      if (mountedRef.current) setEnablingTool(false)
+    }
+  }, [runRefresh])
+
   useEffect(() => {
     if (started.current) return
     started.current = true
     const controller = new AbortController()
     ;(async () => {
       try {
+        const library = await listToolsRemote().catch(() => null)
+        if (controller.signal.aborted) return
+        const trendingTool = library?.tools.find(
+          (t) => t.ref.packageId === "scispark.builtin" && t.ref.skillId === "trending",
+        )
+        if (trendingTool && !trendingTool.enabled) {
+          setState({ status: "disabled" })
+          return
+        }
         const vault = await getOpenVault()
         const [tSettings, userModel, cached] = await Promise.all([
           loadTrendingSettingsRemote(),
@@ -301,6 +347,24 @@ export default function TrendingPage() {
               : "Loading…"
           }
         />
+      )}
+      {state.status === "disabled" && (
+        <div className="mt-8 border border-border-warm rounded-card px-5 py-6 bg-light-surface max-w-lg">
+          <h2 className="font-heading text-[18px] text-espresso tracking-heading-card">
+            Trending is currently off for this profile
+          </h2>
+          <p className="mt-2 text-[13px] text-muted-text tracking-body">
+            Enable Trending to track rising topics and highly cited papers in your research fields.
+          </p>
+          {enableError && (
+            <p role="alert" className="mt-3 text-[13px] text-accent-ink">
+              {enableError}
+            </p>
+          )}
+          <Button onClick={() => void enableTrending()} disabled={enablingTool} className="mt-4">
+            {enablingTool ? "Enabling…" : "Enable Trending"}
+          </Button>
+        </div>
       )}
       {state.status === "empty" && (
         <div className="mt-8 border border-border-warm rounded-card px-5 py-6 bg-light-surface max-w-lg">

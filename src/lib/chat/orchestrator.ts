@@ -72,6 +72,8 @@ export interface AskChatInput {
   operationId?: string
   selection?: ChatSelection
   explicitTool?: ToolRef
+  /** Bypass automatic tool intent routing when the user explicitly chooses Discuss. */
+  skipToolRouting?: boolean
 }
 
 export interface AskChatResult {
@@ -103,7 +105,7 @@ export function parseAskChatInput(value: unknown): AskChatInput {
     throw new Error("chat input must be an object")
   }
   const record = value as Record<string, unknown>
-  const allowed = new Set(["sessionId", "question", "readSourcesOnly", "projectId", "paperSlug", "mode", "sources", "operationId", "selection", "explicitTool"])
+  const allowed = new Set(["sessionId", "question", "readSourcesOnly", "projectId", "paperSlug", "mode", "sources", "operationId", "selection", "explicitTool", "skipToolRouting"])
   if (Object.keys(record).some((key) => !allowed.has(key))) {
     throw new Error("chat input contains unsupported fields")
   }
@@ -134,6 +136,7 @@ export function parseAskChatInput(value: unknown): AskChatInput {
     throw new Error("projectId must be a non-empty string")
   }
   if (record.explicitTool !== undefined && (record.readSourcesOnly === true || record.selection !== undefined)) throw new Error("Choose a tool or a saved-paper discussion scope")
+  if (record.skipToolRouting !== undefined && typeof record.skipToolRouting !== "boolean") throw new Error("skipToolRouting must be a boolean")
   const selection = record.selection === undefined ? undefined : ChatSelectionSchema.parse(record.selection)
   if (selection && record.mode === "search") throw new Error("Selected passages require paper chat")
   return {
@@ -147,6 +150,7 @@ export function parseAskChatInput(value: unknown): AskChatInput {
     ...(record.mode ? { mode: record.mode } : {}),
     ...(record.sources ? { sources: record.sources as SourceId[] } : {}),
     ...(record.operationId ? { operationId: record.operationId as string } : {}),
+    ...(record.skipToolRouting === true ? { skipToolRouting: true } : {}),
   }
 }
 
@@ -235,7 +239,7 @@ async function askChatTurn(storage: VaultStorage, opts: AskChatOpts): Promise<As
   const nativeScope = currentRunAttemptScope()
   const internalToolResult = !!nativeScope && session.messages.some(m => m.blocks?.some(b => b.type === "tool-run" && b.runId === nativeScope.runId))
   if (input.selection && !session.paperContext) throw new ChatScopeError("Select a passage from a paper to ask about it")
-  const requestSignature = JSON.stringify({ ...(input.selection ? { selection: input.selection } : {}), ...(input.explicitTool ? { explicitTool: input.explicitTool } : {}), mode: input.mode ?? "chat", readSourcesOnly: input.readSourcesOnly, sources: input.sources ? [...new Set(input.sources)].sort() : null })
+  const requestSignature = JSON.stringify({ ...(input.selection ? { selection: input.selection } : {}), ...(input.explicitTool ? { explicitTool: input.explicitTool } : {}), ...(input.skipToolRouting ? { skipToolRouting: true } : {}), mode: input.mode ?? "chat", readSourcesOnly: input.readSourcesOnly, sources: input.sources ? [...new Set(input.sources)].sort() : null })
   if (input.operationId && session.messages.some((m) => m.operationId === input.operationId)) {
     const question = session.messages.find((m) => m.operationId === input.operationId && m.role === "user")
     if (question?.content !== input.question && !(internalToolResult && !question)) throw new Error("This operation already belongs to a different question")
@@ -289,8 +293,8 @@ async function askChatTurn(storage: VaultStorage, opts: AskChatOpts): Promise<As
 async function routeToolQuestion(opts: AskChatOpts, session: ChatSession): Promise<ChatMessage | null> {
   const ctx = opts.workflowContext, input = opts.input
   // Internal native Find Papers inherits the actual host scope. No client flag
-  // can suppress routing or obtain this authorization.
-  if (!ctx || currentRunAttemptScope() || input.selection || input.readSourcesOnly) return null
+  // can obtain tool authorization; `skipToolRouting` only opts into plain chat.
+  if (!ctx || currentRunAttemptScope() || input.selection || input.readSourcesOnly || (input.skipToolRouting && !input.explicitTool)) return null
   const previousRun = session.messages.slice(0, -1).toReversed().flatMap(m => m.blocks ?? []).find(b => b.type === "tool-run")
   // Only a standalone continuation reuses the old run. A newly selected tool
   // or a request such as "continue with a literature review" needs fresh routing.
@@ -304,15 +308,15 @@ async function routeToolQuestion(opts: AskChatOpts, session: ChatSession): Promi
   }
   const resolution = await resolveToolIntent(ctx, intentInput)
   if (resolution.kind === "chat") return null
-  if (resolution.kind === "clarify") return { role: "assistant", content: resolution.question }
-  if (resolution.kind === "add-tool") return { role: "assistant", content: resolution.message }
+  if (resolution.kind === "clarify") return { role: "assistant", content: resolution.question, systemNotice: true, noticeKind: "tool-clarify" }
+  if (resolution.kind === "add-tool") return { role: "assistant", content: resolution.message, systemNotice: true, noticeKind: "tool-unavailable" }
   if (resolution.kind === "choose") return { role: "assistant", content: "", blocks: [{ type: "tool-choice", choice: resolution.choice }] }
   if (resolution.existingRunId) return { role: "assistant", content: "Your existing run is retained. Open it to continue its saved work.", blocks: [{ type: "tool-run", runId: resolution.existingRunId, tool: resolution.tool }] }
   const available = (await listToolLibrary(ctx)).tools.some(t => t.enabled && t.readiness.status === "ready" && exactRef(t.ref) === exactRef(resolution.tool))
-  if (!available) return { role: "assistant", content: "This tool changed. Open Tools to enable its current version or finish setup." }
+  if (!available) return { role: "assistant", content: "This tool changed. Open Tools to enable its current version or finish setup.", systemNotice: true, noticeKind: "tool-unavailable" }
   let declaredInput
   try { declaredInput = await bindToolRunInput(ctx, intentInput, resolution.tool) }
-  catch (error) { if (error instanceof ToolInputBindingError) return { role: "assistant", content: error.message }; throw error }
+  catch (error) { if (error instanceof ToolInputBindingError) return { role: "assistant", content: error.message, systemNotice: true, noticeKind: "tool-unavailable" }; throw error }
   const run = await startRun(ctx, { operationId: intentOperationId(session.id, operationId), tool: resolution.tool, input: declaredInput, sessionId: session.id, contextRefs: intentInput.contextRefs, writeIntent: deriveWriteIntent(input.question) })
   return { role: "assistant", content: "Your research run is saved.", blocks: [{ type: "tool-run", runId: run.id, tool: run.tool }] }
 }

@@ -148,3 +148,54 @@ it("does not substitute for a named disabled tool",async()=>{
  expect(await resolveToolIntent(ctx,{...input,question:"Use Evidence Atlas to review speech"})).toMatchObject({kind:"add-tool"})
  expect(classify).not.toHaveBeenCalled()
 })
+
+it("keeps analytical comparison follow-ups after Find papers in Discuss without calling classifier", async () => {
+  const { ctx, input, classify } = await fixture()
+  const searchConversation =
+    "user: accelerated iTBS treatment resistant depression\nassistant: Found 8 papers for accelerated iTBS trials in TRD."
+  const prompts = [
+    "Compare the new clinical trials we just found in search against the remission durability and sgACC targeting conclusions in my saved knowledge base, citing both the new papers and my saved wiki notes.",
+    "Do these newly found papers agree with my saved knowledge base?",
+    "Based on my saved papers, how do these approaches differ?",
+    "Are these results consistent with the findings above?",
+  ]
+  for (const question of prompts) {
+    expect(
+      await resolveToolIntent(ctx, {
+        ...input,
+        operationId: randomUUID(),
+        question,
+        conversation: searchConversation,
+      }),
+    ).toEqual({ kind: "chat" })
+  }
+  expect(classify).not.toHaveBeenCalled()
+})
+
+it("prefers chat over clarify for follow-ups after search results while still routing explicit new searches", async () => {
+  const { ctx, input, classify, tools } = await fixture()
+  const searchConversation =
+    "user: soft actuators\nassistant: Found 6 papers for soft pneumatic actuators."
+
+  // Ambiguous short follow-up after search results: classifier says clarify -> prefer chat.
+  classify.mockResolvedValueOnce({ kind: "clarify", toolIds: [] })
+  expect(
+    await resolveToolIntent(ctx, {
+      ...input,
+      operationId: randomUUID(),
+      question: "What about durability and fatigue limits?",
+      conversation: searchConversation,
+    }),
+  ).toEqual({ kind: "chat" })
+
+  // Affirmative request to find newer papers still routes through classifier.
+  classify.mockResolvedValueOnce({ kind: "tools", toolIds: [1] })
+  expect(
+    await resolveToolIntent(ctx, {
+      ...input,
+      operationId: randomUUID(),
+      question: "Now find newer papers on bistable Kirigami shells",
+      conversation: searchConversation,
+    }),
+  ).toMatchObject({ kind: "run", tool: tools[1].ref })
+})

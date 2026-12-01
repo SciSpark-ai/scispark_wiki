@@ -18,8 +18,11 @@ export interface AnchorDiscipline {
 /** Upper bound on how many anchor disciplines the leaderboard scopes to. */
 export const MAX_ANCHORS = 3
 
-/** Secondary-field ratio threshold when multiple free-text labels collapse into a single field. */
-const SECONDARY_FIELD_MIN_RATIO = 0.3
+/** Canonical OpenAlex ID for Computer Science (the broad field most prone to swallowing interdisciplinary queries). */
+const COMPUTER_SCIENCE_ID = "https://openalex.org/fields/17"
+
+/** Secondary-field ratio threshold when multiple free-text labels with no catalog match collapse into CS. */
+const SECONDARY_FIELD_MIN_RATIO = 0.4
 
 /** Legacy identity helper for compatibility fixtures; no longer a valid scope. */
 export function customAnchor(label: string): AnchorDiscipline {
@@ -135,6 +138,11 @@ const DISCIPLINE_ALIASES: ReadonlyArray<readonly [string, string]> = [
   ["molecular biology", "13"],
   ["cell biology", "13"],
   ["biochemistry", "13"],
+  ["structural biology", "13"],
+  ["enzymology", "13"],
+  ["structural enzymology", "13"],
+  ["computational biology", "13"],
+  ["bioinformatics", "13"],
   ["genetics", "13"],
   ["biophysics", "13"],
   ["biotechnology", "13"],
@@ -147,7 +155,12 @@ const DISCIPLINE_ALIASES: ReadonlyArray<readonly [string, string]> = [
   ["epidemiology", "27"],
   ["public health", "27"],
   ["psychiatry", "27"],
+  ["computational psychiatry", "27"],
   ["neuroscience", "28"],
+  ["computational neuroscience", "28"],
+  ["auditory neuroscience", "28"],
+  ["clinical neuroscience", "28"],
+  ["systems neuroscience", "28"],
   ["neurobiology", "28"],
   ["psychology", "32"],
   ["cognitive psychology", "32"],
@@ -158,10 +171,30 @@ const DISCIPLINE_ALIASES: ReadonlyArray<readonly [string, string]> = [
   ["macroeconomics", "20"],
   ["microeconomics", "20"],
   ["physics", "31"],
+  ["mechanical physics", "31"],
+  ["computational physics", "31"],
   ["astronomy", "31"],
   ["astrophysics", "31"],
   ["chemistry", "16"],
+  ["computational chemistry", "16"],
   ["mathematics", "26"],
+  ["pure mathematics", "26"],
+  ["mathematical physics", "26"],
+  ["geometric analysis", "26"],
+  ["differential geometry", "26"],
+  ["ricci flow", "26"],
+  ["stochastic partial differential equations", "26"],
+  ["stochastic pdes", "26"],
+  ["stochastic pde", "26"],
+  ["partial differential equations", "26"],
+  ["parabolic pdes", "26"],
+  ["parabolic pde", "26"],
+  ["algebraic geometry", "26"],
+  ["number theory", "26"],
+  ["topology", "26"],
+  ["functional analysis", "26"],
+  ["harmonic analysis", "26"],
+  ["probability theory", "26"],
   ["math", "26"],
   ["maths", "26"],
   ["statistics", "26"],
@@ -201,6 +234,8 @@ const DISCIPLINE_ALIASES: ReadonlyArray<readonly [string, string]> = [
   ["accounting", "14"],
   // Common CJK discipline names
   ["神经科学", "28"],
+  ["计算神经科学", "28"],
+  ["听觉神经科学", "28"],
   ["脑科学", "28"],
   ["认知神经科学", "28"],
   ["生物学", "11"],
@@ -211,11 +246,15 @@ const DISCIPLINE_ALIASES: ReadonlyArray<readonly [string, string]> = [
   ["分子生物学", "13"],
   ["细胞生物学", "13"],
   ["生物化学", "13"],
+  ["结构生物学", "13"],
+  ["酶学", "13"],
   ["遗传学", "13"],
   ["生物物理学", "13"],
   ["生物技术", "13"],
   ["医学", "27"],
   ["临床医学", "27"],
+  ["精神病学", "27"],
+  ["精神医学", "27"],
   ["生物医学", "27"],
   ["肿瘤学", "27"],
   ["流行病学", "27"],
@@ -237,7 +276,12 @@ const DISCIPLINE_ALIASES: ReadonlyArray<readonly [string, string]> = [
   ["分析化学", "16"],
   ["物理化学", "16"],
   ["数学", "26"],
+  ["纯数学", "26"],
   ["应用数学", "26"],
+  ["几何分析", "26"],
+  ["微分几何", "26"],
+  ["偏微分方程", "26"],
+  ["随机偏微分方程", "26"],
   ["统计学", "26"],
   ["计算机科学", "17"],
   ["计算机", "17"],
@@ -411,14 +455,17 @@ export function matchCatalogFields(label: string): AnchorDiscipline[] {
  * Rolls a user's narrow interest labels up to their broad parent disciplines:
  *
  * 1. Labels matching the bundled OpenAlex field/subfield catalog (or common
- *    discipline names, including CJK) resolve directly without risking a broad
- *    Computer Science corpus swallowing them.
- * 2. Remaining free-text labels query `fieldGroupFn` and take each label's
- *    modal (highest-count) canonical field, summing counts per field id across
- *    labels so distinct fields are preserved up to `MAX_ANCHORS`.
- * 3. If the user listed multiple distinct labels yet every label collapsed
- *    into a single broad field (e.g. CS swallowing interdisciplinary "AI + X"
- *    topics), strong secondary fields (>= 30% of that label's top count) are
+ *    discipline names, including compound and CJK names) resolve directly.
+ *    When one or more explicit canonical disciplines are matched, those
+ *    authoritative matches are returned without letting narrow free-text
+ *    sub-topics pull in adjacent mega-fields (e.g. Computer Science or
+ *    Physics and Astronomy).
+ * 2. When NO label matches the catalog, free-text labels fall back to
+ *    `fieldGroupFn` and take each label's modal (highest-count) canonical
+ *    field, summing counts per field id across labels up to `MAX_ANCHORS`.
+ * 3. Only when NO explicit catalog discipline matched AND every free-text
+ *    label collapsed into the broad `Computer Science` field, genuinely
+ *    distinct non-CS secondary fields (>= 40% of a label's top count) are
  *    also surfaced up to `MAX_ANCHORS`.
  *
  * A label whose lookup throws or returns no entries contributes nothing and
@@ -441,30 +488,40 @@ export async function deriveAnchorDisciplines(
   }
   if (uniqueLabels.length === 0) return []
 
-  const totals = new Map<string, { label: string; directHits: number; count: number }>()
-  const addField = (field: AnchorDiscipline, delta: { directHits?: number; count?: number }) => {
-    const existing = totals.get(field.id)
-    if (existing) {
-      existing.directHits += delta.directHits ?? 0
-      existing.count += delta.count ?? 0
-    } else {
-      totals.set(field.id, {
-        label: field.label,
-        directHits: delta.directHits ?? 0,
-        count: delta.count ?? 0,
-      })
-    }
-  }
-
+  const directTotals = new Map<string, { label: string; directHits: number }>()
   const networkLabels: string[] = []
   for (const label of uniqueLabels) {
     const direct = matchCatalogFields(label)
     if (direct.length > 0) {
       for (const field of direct) {
-        addField(field, { directHits: 1 })
+        const existing = directTotals.get(field.id)
+        if (existing) existing.directHits += 1
+        else directTotals.set(field.id, { label: field.label, directHits: 1 })
       }
     } else {
       networkLabels.push(label)
+    }
+  }
+
+  // Authoritative explicit disciplines already matched — do not let narrow
+  // free-text sub-topics bleed unrelated mega-fields (e.g. CS or Physics).
+  if (directTotals.size > 0) {
+    return [...directTotals.entries()]
+      .sort(([, a], [, b]) => b.directHits - a.directHits || a.label.localeCompare(b.label))
+      .slice(0, MAX_ANCHORS)
+      .flatMap(([id]) => {
+        const field = canonicalAnchor(id)
+        return field ? [field] : []
+      })
+  }
+
+  const totals = new Map<string, { label: string; count: number }>()
+  const addField = (field: AnchorDiscipline, count: number) => {
+    const existing = totals.get(field.id)
+    if (existing) {
+      existing.count += count
+    } else {
+      totals.set(field.id, { label: field.label, count })
     }
   }
 
@@ -487,41 +544,42 @@ export async function deriveAnchorDisciplines(
   for (const entries of groupResults) {
     if (entries.length === 0) continue
     const top = entries[0]
-    addField({ id: top.key, label: top.label }, { count: top.count })
+    addField({ id: top.key, label: top.label }, top.count)
   }
 
-  // Multi-topic collapse guard: when the user explicitly provided multiple
-  // distinct labels but all of them collapsed into a single field (commonly
-  // Computer Science absorbing interdisciplinary "AI + X" queries), promote
-  // strong secondary fields (>= 30% of that label's top count).
+  // Multi-topic CS-collapse guard: ONLY when no explicit catalog discipline
+  // matched AND multiple free-text labels all collapsed into Computer Science,
+  // promote genuinely strong non-CS secondary fields (>= 40% of top count).
   if (uniqueLabels.length > 1 && totals.size === 1) {
     const [onlyId] = totals.keys()
-    const secondary = new Map<string, { label: string; count: number }>()
-    for (const entries of groupResults) {
-      if (entries.length < 2) continue
-      const topCount = entries[0].count
-      if (topCount <= 0) continue
-      for (const entry of entries.slice(1)) {
-        if (entry.key === onlyId) continue
-        if (entry.count < topCount * SECONDARY_FIELD_MIN_RATIO) continue
-        const existing = secondary.get(entry.key)
-        if (existing) {
-          existing.count += entry.count
-        } else {
-          secondary.set(entry.key, { label: entry.label, count: entry.count })
+    if (onlyId === COMPUTER_SCIENCE_ID) {
+      const secondary = new Map<string, { label: string; count: number }>()
+      for (const entries of groupResults) {
+        if (entries.length < 2) continue
+        const topCount = entries[0].count
+        if (topCount <= 0) continue
+        for (const entry of entries.slice(1)) {
+          if (entry.key === onlyId) continue
+          if (entry.count < topCount * SECONDARY_FIELD_MIN_RATIO) continue
+          const existing = secondary.get(entry.key)
+          if (existing) {
+            existing.count += entry.count
+          } else {
+            secondary.set(entry.key, { label: entry.label, count: entry.count })
+          }
         }
       }
-    }
-    const promoted = [...secondary.entries()]
-      .sort(([, a], [, b]) => b.count - a.count || a.label.localeCompare(b.label))
-      .slice(0, MAX_ANCHORS - 1)
-    for (const [id, info] of promoted) {
-      addField({ id, label: info.label }, { count: info.count })
+      const promoted = [...secondary.entries()]
+        .sort(([, a], [, b]) => b.count - a.count || a.label.localeCompare(b.label))
+        .slice(0, MAX_ANCHORS - 1)
+      for (const [id, info] of promoted) {
+        addField({ id, label: info.label }, info.count)
+      }
     }
   }
 
   return [...totals.entries()]
-    .sort(([, a], [, b]) => b.directHits - a.directHits || b.count - a.count || a.label.localeCompare(b.label))
+    .sort(([, a], [, b]) => b.count - a.count || a.label.localeCompare(b.label))
     .slice(0, MAX_ANCHORS)
     .flatMap(([id]) => {
       const field = canonicalAnchor(id)

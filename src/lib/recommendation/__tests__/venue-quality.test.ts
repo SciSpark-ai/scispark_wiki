@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 import type { PaperRecord } from "../../papers/types"
 import { VenueSignalSchema } from "../contract"
-import { deriveVenueSignal, isCampusOrStudentBulletin } from "../venue-quality"
+import { deriveVenueSignal, isCampusOrStudentBulletin, isDissertationOrThesis } from "../venue-quality"
 
 const NOW = new Date("2026-07-12T10:00:00.000Z")
 
@@ -98,6 +98,51 @@ describe("deriveVenueSignal", () => {
 
     const biorxiv = deriveVenueSignal(makePaper({ source: "openalex", venue: "bioRxiv" }), NOW)
     expect(biorxiv!.score).toBe(65)
+  })
+
+  it("ranks dissertations, theses, and institutional thesis repositories below preprints and journals", () => {
+    const escholarship = makePaper({
+      venue: "eScholarship (University of California)",
+      publicationTypes: ["dissertation"],
+      sourceQuality: { isCore: false, hIndex: 120, sourceType: "repository" },
+    })
+    const escholarshipSignal = deriveVenueSignal(escholarship, NOW)
+    expect(isDissertationOrThesis(escholarship)).toBe(true)
+    expect(escholarshipSignal).toBeDefined()
+    expect(VenueSignalSchema.parse(escholarshipSignal)).toEqual(escholarshipSignal)
+    expect(escholarshipSignal!.score).toBe(28)
+    expect(escholarshipSignal!.cohort).toBe("dissertation")
+
+    const repoOnly = makePaper({
+      venue: "eScholarship",
+      sourceQuality: { isCore: false, hIndex: 80, sourceType: "repository" },
+    })
+    expect(isDissertationOrThesis(repoOnly)).toBe(true)
+    expect(deriveVenueSignal(repoOnly, NOW)?.score).toBe(28)
+
+    const proquest = makePaper({ source: "s2", venue: "ProQuest Dissertations & Theses" })
+    expect(isDissertationOrThesis(proquest)).toBe(true)
+    expect(deriveVenueSignal(proquest, NOW)?.score).toBe(28)
+
+    const dspace = makePaper({ source: "openalex", venue: "DSpace@MIT" })
+    expect(isDissertationOrThesis(dspace)).toBe(true)
+    expect(deriveVenueSignal(dspace, NOW)?.score).toBe(28)
+
+    const thesisTypeOnly = makePaper({
+      source: "openalex",
+      venue: "University of California, Berkeley",
+      publicationTypes: ["Doctoral Thesis"],
+    })
+    expect(isDissertationOrThesis(thesisTypeOnly)).toBe(true)
+    expect(deriveVenueSignal(thesisTypeOnly, NOW)?.score).toBe(28)
+
+    // Preprints and peer-reviewed journals stay unaffected and score strictly higher.
+    const biorxiv = makePaper({ source: "openalex", venue: "bioRxiv" })
+    const pubmed = makePaper({ source: "pubmed", ids: { pmid: "12345678" }, venue: "Biochemistry" })
+    expect(isDissertationOrThesis(biorxiv)).toBe(false)
+    expect(isDissertationOrThesis(pubmed)).toBe(false)
+    expect(deriveVenueSignal(biorxiv, NOW)!.score).toBeGreaterThan(escholarshipSignal!.score)
+    expect(deriveVenueSignal(pubmed, NOW)!.score).toBeGreaterThan(escholarshipSignal!.score)
   })
 
   it("returns undefined when no verifiable venue standing signal exists", () => {

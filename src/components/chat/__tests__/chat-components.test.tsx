@@ -615,3 +615,67 @@ it("clears the cached request on any non-409 error so the user can choose an alt
     choose.mockRestore()
   }
 })
+
+describe("MessageBubble — tool-clarify and tool-unavailable system notices", () => {
+  it("never renders Save to knowledge base on tool-clarify and wires Discuss in chat / Find papers / Open Tools", () => {
+    const onSave = vi.fn()
+    const onDiscuss = vi.fn()
+    const onFind = vi.fn()
+    const { host } = mount(
+      <MessageBubble
+        message={assistantMessage({
+          content: "Would you like to discuss this, find papers, or run a research tool?",
+          systemNotice: true,
+          noticeKind: "tool-clarify",
+        })}
+        pageTitleById={{}}
+        onSave={onSave}
+        saving={false}
+        onDiscussInChat={onDiscuss}
+        onFindPapers={onFind}
+      />,
+    )
+    expect(host.textContent).not.toContain("Save to knowledge base")
+    const discussBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Discuss in chat")
+    const findBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Find papers")
+    const toolsLink = host.querySelector('a[href="/tools"]')
+    expect(discussBtn).toBeDefined()
+    expect(findBtn).toBeDefined()
+    expect(toolsLink?.textContent).toBe("Open Tools")
+
+    act(() => { discussBtn!.click() })
+    act(() => { findBtn!.click() })
+    expect(onDiscuss).toHaveBeenCalledTimes(1)
+    expect(onFind).toHaveBeenCalledTimes(1)
+  })
+
+  it("suppresses Save to knowledge base defensively on legacy tool-clarify and tool-unavailable messages", () => {
+    const clarifyHtml = renderToStaticMarkup(
+      <MessageBubble
+        message={assistantMessage({
+          content: "Would you like to discuss this, find papers, or run a research tool?",
+        })}
+        pageTitleById={{}}
+        onSave={() => {}}
+        saving={false}
+      />,
+    )
+    expect(clarifyHtml).not.toContain("Save to knowledge base")
+    expect(clarifyHtml).toContain("Discuss in chat")
+
+    const unavailableHtml = renderToStaticMarkup(
+      <MessageBubble
+        message={assistantMessage({
+          content: "Add a tool from Tools for this research task.",
+          systemNotice: true,
+          noticeKind: "tool-unavailable",
+        })}
+        pageTitleById={{}}
+        onSave={() => {}}
+        saving={false}
+      />,
+    )
+    expect(unavailableHtml).not.toContain("Save to knowledge base")
+    expect(unavailableHtml).toContain('href="/tools"')
+  })
+})

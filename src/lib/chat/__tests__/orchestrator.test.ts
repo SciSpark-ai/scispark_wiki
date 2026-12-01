@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest"
+import { describe, it, expect, vi } from "vitest"
 import { MemoryVaultStorage } from "../../vault/memory-storage"
 import { MockProvider } from "../../llm/mock-provider"
 import type { LLMProvider, LLMResult } from "../../llm/types"
@@ -877,5 +877,87 @@ describe("askChat — same-session concurrency", () => {
       "Second concurrent question",
       expect.stringContaining("knowledge base is empty"),
     ])
+  })
+})
+
+describe("askChat — tool routing notices & skipToolRouting (P0 #2)", () => {
+  it("validates skipToolRouting in parseAskChatInput and marks clarify/add-tool notices as systemNotice", async () => {
+    const { parseAskChatInput } = await import("../orchestrator")
+    expect(
+      parseAskChatInput({
+        sessionId: "chat_1",
+        question: "Compare these",
+        readSourcesOnly: false,
+        skipToolRouting: true,
+      }).skipToolRouting,
+    ).toBe(true)
+    expect(() =>
+      parseAskChatInput({
+        sessionId: "chat_1",
+        question: "Compare these",
+        readSourcesOnly: false,
+        skipToolRouting: "yes",
+      }),
+    ).toThrow(/skipToolRouting/i)
+
+    const intentMod = await import("../../extensions/intent")
+    const resolveSpy = vi.spyOn(intentMod, "resolveToolIntent")
+    try {
+      const storage = new MemoryVaultStorage()
+      const fakeCtx = {
+        profileId: "11111111-1111-4111-8111-111111111111",
+        vaultId: "a".repeat(64),
+        vaultPath: "/tmp/fake",
+        runtimeRoot: "/tmp/fake-rt",
+        storage,
+      }
+
+      resolveSpy.mockResolvedValueOnce({
+        kind: "clarify",
+        question: "Would you like to discuss this, find papers, or run a research tool?",
+      })
+      const clarified = await askChat(storage, {
+        workflowContext: fakeCtx,
+        input: { sessionId: "chat_clarify", question: "Do something with this", readSourcesOnly: false },
+        settings: SETTINGS,
+        now: NOW,
+      })
+      expect(clarified.message.systemNotice).toBe(true)
+      expect(clarified.message.noticeKind).toBe("tool-clarify")
+      const savedClarify = await loadSession(storage, "chat_clarify")
+      expect(savedClarify?.messages[1].systemNotice).toBe(true)
+      expect(savedClarify?.messages[1].noticeKind).toBe("tool-clarify")
+
+      resolveSpy.mockResolvedValueOnce({
+        kind: "add-tool",
+        message: "Add a tool from Tools for this research task.",
+      })
+      const unavailable = await askChat(storage, {
+        workflowContext: fakeCtx,
+        input: { sessionId: "chat_unavail", question: "Conduct a literature review", readSourcesOnly: false },
+        settings: SETTINGS,
+        now: NOW,
+      })
+      expect(unavailable.message.systemNotice).toBe(true)
+      expect(unavailable.message.noticeKind).toBe("tool-unavailable")
+
+      // skipToolRouting: true bypasses resolveToolIntent and goes straight to Discuss.
+      resolveSpy.mockClear()
+      const skipped = await askChat(storage, {
+        workflowContext: fakeCtx,
+        input: {
+          sessionId: "chat_clarify",
+          question: "Do something with this",
+          readSourcesOnly: false,
+          skipToolRouting: true,
+        },
+        settings: SETTINGS,
+        now: NOW,
+      })
+      expect(resolveSpy).not.toHaveBeenCalled()
+      expect(skipped.message.noticeKind).toBe("empty-kb")
+    } finally {
+      resolveSpy.mockRestore()
+    }
   })
 })

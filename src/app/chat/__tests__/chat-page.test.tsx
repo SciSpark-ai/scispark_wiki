@@ -23,6 +23,8 @@ let searchParamsValue = new URLSearchParams("new=1")
 let paramsValue: { id?: string } = {}
 const findPapersTool = { packageId: "scispark.builtin", skillId: "find-papers", version: "1", digest: "a".repeat(64) }
 const reviewTool = { packageId: "fixture.import", skillId: "review", version: "1", digest: "b".repeat(64) }
+const listToolsRemoteMock = vi.fn()
+const updateToolVersionRemoteMock = vi.fn()
 
 vi.mock("@/lib/skills/job-client", () => ({
   observeSkillJob: (...args: unknown[]) => observeSkillJobMock(...args),
@@ -31,10 +33,8 @@ vi.mock("@/lib/skills/job-client", () => ({
 // original response and narrowing assertions.
 vi.mock("@/lib/extensions/client", async original => ({
   ...await original<object>(),
-  listToolsRemote: async () => ({ tools: [
-    { ref: findPapersTool, name: "Find papers", enabled: true, readiness: { status: "ready" } },
-    { ref: reviewTool, name: "Evidence Atlas", enabled: true, readiness: { status: "ready" } },
-  ] }),
+  listToolsRemote: (...args: unknown[]) => listToolsRemoteMock(...args),
+  updateToolVersionRemote: (...args: unknown[]) => updateToolVersionRemoteMock(...args),
   chooseToolRemote: (...args: unknown[]) => chooseToolRemoteMock(...args),
 }))
 vi.mock("@/components/chat/ToolRunBlock", () => ({ ToolRunBlock: ({ runId }: { runId: string }) => <div>Research run {runId}</div> }))
@@ -121,6 +121,13 @@ beforeEach(() => {
   vi.clearAllMocks()
   askChatRemoteMock.mockReset()
   chooseToolRemoteMock.mockReset()
+  listToolsRemoteMock.mockReset().mockResolvedValue({
+    tools: [
+      { ref: findPapersTool, name: "Find papers", enabled: true, readiness: { status: "ready" } },
+      { ref: reviewTool, name: "Evidence Atlas", enabled: true, readiness: { status: "ready" } },
+    ],
+  })
+  updateToolVersionRemoteMock.mockReset().mockResolvedValue({ updated: true })
   observeSkillJobMock.mockReset().mockResolvedValue(undefined)
   paramsValue = {}
   searchParamsValue = new URLSearchParams("new=1")
@@ -666,6 +673,105 @@ describe("ChatSessionPage (/chat/[id])", () => {
       resolveAsk?.({ sessionId: "chat_1", message: { role: "assistant", content: "Done", citedPageIds: [] } })
       await new Promise((r) => setTimeout(r, 0))
     })
+    cleanup()
+  })
+
+  it("auto-enables disabled Find papers on 1-click empty-KB CTA so new profiles never hit HTTP 409", async () => {
+    paramsValue = { id: "chat_cold" }
+    listToolsRemoteMock.mockResolvedValue({
+      tools: [
+        { ref: findPapersTool, name: "Find papers", enabled: false, readiness: { status: "ready" } },
+      ],
+    })
+    loadSessionMock.mockResolvedValue(
+      session({
+        id: "chat_cold",
+        messages: [
+          { role: "user", content: "Soft pneumatic actuators vs Kirigami grippers" },
+          {
+            role: "assistant",
+            content: "Your knowledge base is empty, so there is nothing saved for me to answer from yet.",
+            systemNotice: true,
+            noticeKind: "empty-kb",
+            citedPageIds: [],
+          },
+        ],
+      }),
+    )
+    askChatRemoteMock.mockResolvedValue({
+      sessionId: "chat_cold",
+      message: { role: "assistant", content: "Found 5 papers.", citedPageIds: [] },
+    })
+
+    const { container, cleanup } = await renderPage(<ChatSessionPage />)
+    const findBtn = findByText(container, "button", "Find papers for this question")
+    expect(findBtn).toBeDefined()
+
+    await act(async () => {
+      findBtn!.click()
+      await new Promise((r) => setTimeout(r, 0))
+    })
+
+    expect(updateToolVersionRemoteMock).toHaveBeenCalledWith(
+      JSON.stringify(["scispark.builtin", "find-papers"]),
+      expect.objectContaining({ action: "enable", enabled: true }),
+    )
+    expect(askChatRemoteMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: "chat_cold",
+        question: "Soft pneumatic actuators vs Kirigami grippers",
+        mode: "search",
+      }),
+      expect.any(Function),
+      undefined,
+      expect.any(Function),
+    )
+    cleanup()
+  })
+
+  it("re-asks the preceding user question with skipToolRouting: true when clicking Discuss in chat on a tool-clarify notice", async () => {
+    paramsValue = { id: "chat_clarify" }
+    loadSessionMock.mockResolvedValue(
+      session({
+        id: "chat_clarify",
+        messages: [
+          { role: "user", content: "Compare the new clinical trials against my saved KB" },
+          {
+            role: "assistant",
+            content: "Would you like to discuss this, find papers, or run a research tool?",
+            systemNotice: true,
+            noticeKind: "tool-clarify",
+            operationId: "op_clarify_1",
+          },
+        ],
+      }),
+    )
+    askChatRemoteMock.mockResolvedValue({
+      sessionId: "chat_clarify",
+      message: { role: "assistant", content: "Direct grounded comparison.", citedPageIds: [] },
+    })
+
+    const { container, cleanup } = await renderPage(<ChatSessionPage />)
+    expect(container.textContent).not.toContain("Save to knowledge base")
+    const discussBtn = findByText(container, "button", "Discuss in chat")
+    expect(discussBtn).toBeDefined()
+
+    await act(async () => {
+      discussBtn!.click()
+      await new Promise((r) => setTimeout(r, 0))
+    })
+
+    expect(askChatRemoteMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: "chat_clarify",
+        question: "Compare the new clinical trials against my saved KB",
+        mode: "chat",
+        skipToolRouting: true,
+      }),
+      expect.any(Function),
+      undefined,
+      expect.any(Function),
+    )
     cleanup()
   })
 })

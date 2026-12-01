@@ -229,11 +229,12 @@ describe("runFeed weighted pipeline", () => {
     expect(result.items.every((item) => item.ranking?.total === null)).toBe(true)
     expect(await storage.read(FEED_CACHE_PATH)).toBe("previous")
   })
-  it("runs API assessment batches with bounded concurrency (3) and keeps local CLI engines serialized (1)", async () => {
+  it("runs API assessment batches with bounded concurrency (3, 50 papers) and pre-caps local CLI engines to 24 papers in <=2 serial batches", async () => {
     const runWithSettings = async (settings: LLMSettings) => {
       const storage = await vault()
       let inFlight = 0
       let maxInFlight = 0
+      const batchSizes: number[] = []
       const fastProvider = {
         id: "anthropic" as const,
         complete: async (_model: string, req: { messages: Array<{ content: string }> }) => {
@@ -243,6 +244,7 @@ describe("runFeed weighted pipeline", () => {
           inFlight -= 1
           const batchMatch = req.messages[1].content.match(/<<<PAPERS>>>\n([\s\S]*?)\n<<<END>>>/)
           const parsed = JSON.parse(batchMatch![1]) as Array<{ index: number }>
+          batchSizes.push(parsed.length)
           return llmResult({ assessments: parsed.map((p) => assessment(p.index, 4)) }, "claude-haiku-4-5")
         },
       }
@@ -255,20 +257,91 @@ describe("runFeed weighted pipeline", () => {
         },
         now: NOW,
       })
-      return { res, maxInFlight }
+      return { res, maxInFlight, batchSizes }
     }
 
     const apiRun = await runWithSettings(settingsWithKeys())
-    expect(apiRun.res.stats.ranked).toBe(50)
+    expect(apiRun.res.stats).toEqual({ retrieved: 50, ranked: 50 })
     expect(apiRun.maxInFlight).toBe(3)
+    expect(apiRun.batchSizes).toEqual([20, 20, 10])
 
     const localSettings: LLMSettings = {
       ...DEFAULT_SETTINGS,
       engines: { ...DEFAULT_ENGINES, kind: "claude-code" },
     }
     const localRun = await runWithSettings(localSettings)
-    expect(localRun.res.stats.ranked).toBe(50)
+    expect(localRun.res.stats).toEqual({ retrieved: 50, ranked: 24 })
     expect(localRun.maxInFlight).toBe(1)
+    expect(localRun.batchSizes).toEqual([12, 12])
+    expect(localRun.res.recommendation?.warnings.join(" ")).not.toContain("Some papers could not be assessed")
+  })
+  it("widens to 90 days after initial 14-day assessment when fewer than 4 papers pass relevance", async () => {
+    const storage = await vault()
+    const seenDates: string[] = []
+    const recentOffTopic = Array.from({ length: 16 }, (_, i) => paper({
+      title: `Unrelated notice ${i}`,
+      ids: { doi: `10.1000/recent-${i}` },
+      date: "2026-07-10",
+      abstract: "Sparse attention is barely mentioned in passing here.",
+      venue: "Journal of General Science",
+      source: "openalex",
+    }))
+    const olderRelevant = Array.from({ length: 5 }, (_, i) => paper({
+      title: `Sparse attention mechanism breakthrough ${i}`,
+      ids: { doi: `10.1000/older-${i}` },
+      date: "2026-05-20",
+      abstract: "Sparse attention methods evaluated thoroughly in transformer models.",
+      venue: "Journal of Machine Learning Research",
+      source: "openalex",
+    }))
+    const p = {
+      strong: new MockProvider([llmResult(ONE_QUERY_STRATEGY, "claude-opus-4-8")]),
+      fast: new MockProvider([
+        // Initial 14-day batch of 16: only index 0 passes relevance (>=50); remaining 15 score grade 0.
+        llmResult({ assessments: recentOffTopic.map((_, i) => assessment(i, i === 0 ? 4 : 0)) }, "claude-haiku-4-5"),
+        // Automatic 90-day fallback batch of 5: all 5 pass relevance.
+        llmResult({ assessments: olderRelevant.map((_, i) => assessment(i, 4)) }, "claude-haiku-4-5"),
+      ]),
+    }
+    const result = await runFeed(storage, {
+      searchFn: async (_s, _q, _limit, opts) => {
+        seenDates.push(opts!.fromDate!)
+        return opts!.fromDate === "2026-06-28" ? recentOffTopic : [...recentOffTopic, ...olderRelevant]
+      },
+      settings: settingsWithKeys(),
+      providerOverride: p,
+      now: NOW,
+    })
+    expect(seenDates).toEqual(["2026-06-28", "2026-04-13"])
+    expect(result.recommendation?.olderFromDate).toBe("2026-04-13")
+    expect(result.items).toHaveLength(6)
+    expect(p.fast.calls).toHaveLength(2)
+  })
+  it("continues remaining batches when an earlier batch omits indices under local CLI engines", async () => {
+    const storage = await vault()
+    const localSettings: LLMSettings = {
+      ...DEFAULT_SETTINGS,
+      engines: { ...DEFAULT_ENGINES, kind: "codex" },
+    }
+    const p = {
+      strong: new MockProvider([llmResult(ONE_QUERY_STRATEGY, "gpt-5")]),
+      fast: new MockProvider([
+        // Batch 1 (12 items): model omits 4 items, returning only indices 0..7.
+        llmResult({ assessments: Array.from({ length: 8 }, (_, i) => assessment(i, 4)) }, "gpt-5-mini"),
+        // Batch 2 (12 items): still runs and returns all 12 items.
+        llmResult({ assessments: Array.from({ length: 12 }, (_, i) => assessment(i, 4)) }, "gpt-5-mini"),
+      ]),
+    }
+    const result = await runFeed(storage, {
+      searchFn: async () => candidates(30),
+      settings: localSettings,
+      providerOverride: p,
+      now: NOW,
+    })
+    expect(p.fast.calls).toHaveLength(2)
+    expect(result.stats).toEqual({ retrieved: 30, ranked: 20 })
+    expect(result.items).toHaveLength(12)
+    expect(result.recommendation?.warnings.join(" ")).toContain("20 of 24 candidates")
   })
   it("injects saved/highlighted library signals into strategy and assessment while still excluding saved papers", async () => {
     const storage = await vault()

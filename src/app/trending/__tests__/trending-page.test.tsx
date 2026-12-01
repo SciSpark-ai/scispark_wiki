@@ -17,6 +17,13 @@ const isStaleMock = vi.fn()
 const anchorsMatchBoardMock = vi.fn()
 const refreshTrendingDashboardMock = vi.fn()
 const openSettingsModalMock = vi.fn()
+const listToolsRemoteMock = vi.fn()
+const updateToolVersionRemoteMock = vi.fn()
+
+vi.mock("@/lib/extensions/client", () => ({
+  listToolsRemote: (...args: unknown[]) => listToolsRemoteMock(...args),
+  updateToolVersionRemote: (...args: unknown[]) => updateToolVersionRemoteMock(...args),
+}))
 
 vi.mock("@/lib/skills/job-client", () => ({
   observeSkillJob: (...args: unknown[]) => observeSkillJobMock(...args),
@@ -153,6 +160,17 @@ function clickTopicRow(container: HTMLElement, label: string) {
 beforeEach(() => {
   vi.clearAllMocks()
   observeSkillJobMock.mockReset().mockResolvedValue(undefined)
+  listToolsRemoteMock.mockReset().mockResolvedValue({
+    tools: [
+      {
+        ref: { packageId: "scispark.builtin", skillId: "trending", version: "1", digest: "a".repeat(64) },
+        name: "Trending",
+        enabled: true,
+        readiness: { status: "ready", reasons: [] },
+      },
+    ],
+  })
+  updateToolVersionRemoteMock.mockReset().mockResolvedValue({ updated: true })
   getOpenVaultMock.mockResolvedValue({})
   readUserModelMock.mockResolvedValue({ profile: null, interests: null, feedback: null })
   loadTrendingSettingsRemoteMock.mockResolvedValue(trendingSettings())
@@ -555,6 +573,38 @@ describe("TrendingPage — auto-selected badge & live settings updates", () => {
     expect(container.textContent).toContain("Neuroscience")
     expect(container.textContent).toContain("888")
     expect(container.textContent).not.toContain("111")
+    cleanup()
+  })
+
+  it("renders a 1-click Enable Trending card without calling refresh when Trending tool is disabled on a new profile", async () => {
+    listToolsRemoteMock.mockResolvedValue({
+      tools: [
+        {
+          ref: { packageId: "scispark.builtin", skillId: "trending", version: "1", digest: "a".repeat(64) },
+          name: "Trending",
+          enabled: false,
+          readiness: { status: "ready", reasons: [] },
+        },
+      ],
+    })
+    refreshTrendingDashboardMock.mockResolvedValue(board())
+
+    const { container, cleanup } = await renderPage()
+
+    expect(container.textContent).toContain("Trending is currently off for this profile")
+    expect(refreshTrendingDashboardMock).not.toHaveBeenCalled()
+
+    await act(async () => {
+      clickByText(container, "Enable Trending")
+      await new Promise((r) => setTimeout(r, 0))
+    })
+
+    expect(updateToolVersionRemoteMock).toHaveBeenCalledWith(
+      JSON.stringify(["scispark.builtin", "trending"]),
+      expect.objectContaining({ action: "enable", enabled: true }),
+    )
+    expect(refreshTrendingDashboardMock).toHaveBeenCalledTimes(1)
+    expect(container.textContent).toContain("Sparse Attention")
     cleanup()
   })
 })

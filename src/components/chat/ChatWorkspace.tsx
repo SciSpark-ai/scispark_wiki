@@ -25,9 +25,9 @@ import { LlmErrorMessage } from "@/components/papers/LlmErrorMessage"
 import { prepareReview } from "@/lib/review/client"
 import { ReviewReport } from "./ReviewReport"
 
-import { listToolsRemote, parseToolIntent } from "@/lib/extensions/client"
+import { listToolsRemote, parseToolIntent, updateToolVersionRemote } from "@/lib/extensions/client"
 import type { LibraryTool } from "@/lib/extensions/ui-contract"
-import type { ToolRef } from "@/lib/extensions/contracts"
+import { toolKey, type ToolRef } from "@/lib/extensions/contracts"
 
 const SOURCE_LABELS: Record<SourceId, string> = { arxiv: "arXiv", openalex: "OpenAlex", s2: "Semantic Scholar", pubmed: "PubMed" }
 // Per-tab navigation only; ProfileGate clears this with drafts on profile changes.
@@ -351,6 +351,26 @@ export function ChatWorkspace({ sessionId, fresh = false, resume = false, initia
     finally { sending.current = false; if (mounted.current) { setBusy(false); setStage(null) } }
   }
 
+  async function ensureFindPapersEnabled(): Promise<void> {
+    if (tools.some((t) => t.enabled && t.ref.packageId === "scispark.builtin" && t.ref.skillId === "find-papers")) {
+      return
+    }
+    const library = await listToolsRemote().catch(() => null)
+    const entry = library?.tools.find(
+      (t) => t.ref.packageId === "scispark.builtin" && t.ref.skillId === "find-papers",
+    )
+    if (!entry || entry.enabled) return
+    await updateToolVersionRemote(toolKey({ packageId: "scispark.builtin", skillId: "find-papers" }), {
+      action: "enable",
+      operationId: crypto.randomUUID(),
+      enabled: true,
+    })
+    const refreshed = await listToolsRemote().catch(() => null)
+    if (mounted.current && refreshed) {
+      setTools(refreshed.tools.filter((t) => t.enabled))
+    }
+  }
+
   async function findPapersForQuestion(rawQuery: string) {
     const q = rawQuery.trim().slice(0, 512)
     if (!q || busy || sending.current || scopeError) return
@@ -364,12 +384,54 @@ export function ChatWorkspace({ sessionId, fresh = false, resume = false, initia
     const id = sessionId ?? `chat_${crypto.randomUUID()}`
     try { sessionStorage.setItem(ACTIVE_CHAT_KEY, id) } catch {}
     try {
-      const result = await askChatRemote({
+      await ensureFindPapersEnabled()
+      const runSearch = () => askChatRemote({
         sessionId: id,
         question: q,
         readSourcesOnly: false,
         mode: "search",
         sources: activeSources,
+        operationId: crypto.randomUUID(),
+        ...(session?.projectId ? { projectId: session.projectId } : {}),
+      }, (s) => { if (mounted.current) setStage(s) }, undefined, (text) => { if (mounted.current) setDraft(text) })
+
+      let result
+      try {
+        result = await runSearch()
+      } catch (firstErr) {
+        const msg = firstErr instanceof Error ? firstErr.message : String(firstErr)
+        if (/\bnot enabled\b|Add it from Tools/i.test(msg)) {
+          await updateToolVersionRemote(toolKey({ packageId: "scispark.builtin", skillId: "find-papers" }), {
+            action: "enable",
+            operationId: crypto.randomUUID(),
+            enabled: true,
+          })
+          result = await runSearch()
+        } else {
+          throw firstErr
+        }
+      }
+      if (!mounted.current) return
+      if (sessionId) await reload()
+      else router.push(`/chat/${result.sessionId}`)
+    } catch (e) { if (mounted.current) setError(e instanceof Error ? e.message : String(e)) }
+    finally { sending.current = false; if (mounted.current) { setBusy(false); setStage(null) } }
+  }
+
+  async function discussQuestionDirect(rawQuery: string) {
+    const q = rawQuery.trim()
+    if (!q || busy || sending.current || scopeError) return
+    stickToEnd.current = true
+    sending.current = true; setBusy(true); setError(null); setStage(null); setDraft("")
+    const id = sessionId ?? `chat_${crypto.randomUUID()}`
+    try { sessionStorage.setItem(ACTIVE_CHAT_KEY, id) } catch {}
+    try {
+      const result = await askChatRemote({
+        sessionId: id,
+        question: q,
+        readSourcesOnly: false,
+        mode: "chat",
+        skipToolRouting: true,
         operationId: crypto.randomUUID(),
         ...(session?.projectId ? { projectId: session.projectId } : {}),
       }, (s) => { if (mounted.current) setStage(s) }, undefined, (text) => { if (mounted.current) setDraft(text) })
@@ -379,6 +441,44 @@ export function ChatWorkspace({ sessionId, fresh = false, resume = false, initia
     } catch (e) { if (mounted.current) setError(e instanceof Error ? e.message : String(e)) }
     finally { sending.current = false; if (mounted.current) { setBusy(false); setStage(null) } }
   }
+
+  const discussDirectHandlerRef = useRef<(detail: { operationId?: string; content?: string }) => void>(() => {})
+  useEffect(() => {
+    discussDirectHandlerRef.current = (detail) => {
+      if (!session) return
+      let idx = -1
+      if (detail.operationId) {
+        idx = session.messages.findIndex(
+          (m) => m.role === "assistant" && m.operationId === detail.operationId,
+        )
+      }
+      if (idx < 0 && detail.content) {
+        for (let i = session.messages.length - 1; i >= 0; i -= 1) {
+          if (session.messages[i]?.role === "assistant" && session.messages[i]?.content === detail.content) {
+            idx = i
+            break
+          }
+        }
+      }
+      const searchFrom = idx > 0 ? idx - 1 : session.messages.length - 1
+      for (let i = searchFrom; i >= 0; i -= 1) {
+        const candidate = session.messages[i]
+        if (candidate?.role === "user" && candidate.content.trim() !== "") {
+          void discussQuestionDirect(candidate.content)
+          return
+        }
+      }
+    }
+  })
+
+  useEffect(() => {
+    const onDiscussClarify = (event: Event) => {
+      const detail = (event as CustomEvent<{ operationId?: string; content?: string } | undefined>).detail ?? {}
+      discussDirectHandlerRef.current(detail)
+    }
+    window.addEventListener("scispark-discuss-clarify", onDiscussClarify)
+    return () => window.removeEventListener("scispark-discuss-clarify", onDiscussClarify)
+  }, [])
   async function save(index: number) {
     if (!session) return
     const message = session.messages[index]

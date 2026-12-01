@@ -10,7 +10,7 @@ export function LlmErrorMessage({ message }: { message: string }) {
   const isMissingKey = message.includes("Missing API key for provider")
 
   return (
-    <div className="mt-3 border border-border-warm rounded-card px-3 py-2 bg-light-surface">
+    <div role="alert" className="mt-3 border border-border-warm rounded-card px-3 py-2 bg-light-surface">
       <div className="text-[13px]/[14px] text-espresso">{message}</div>
       {isMissingKey && (
         <Link

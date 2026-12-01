@@ -23,7 +23,7 @@ import {
   type Assessment, type FeedbackEntry, type VenueSignal, type ScoreBreakdown, type RecommendationRun,
 } from "../recommendation/contract"
 import {
-  WEIGHTS, retrieveRecommendationCandidates, scoreCandidate,
+  WEIGHTS, fold, preRankCandidatesForAssessment, retrieveRecommendationCandidates, scoreCandidate,
   selectRecommendations, recencyScore, publicationDate,
   type Candidate, type RecommendationContext, type RecommendedPaper,
 } from "../recommendation/engine"
@@ -543,6 +543,10 @@ export type FeedStage = "strategy" | "retrieval" | "rank" | "rerank"
 /** SP2.1 feed freshness (Tong, 2026-07-19: "the feed should be what happened
  * in the last two weeks"): retrieval is date-windowed to this many days. */
 export const FEED_FRESHNESS_DAYS = 14
+const WIDENED_LOOKBACK_DAYS = 90
+const LOCAL_ENGINE_CANDIDATE_CAP = 24
+const LOCAL_ENGINE_BATCH_SIZE = 12
+const MIN_RANKED_BEFORE_WIDENING = 4
 
 /**
  * Production recommendation orchestrator. Search/assessment are injectable; scoring,
@@ -672,10 +676,14 @@ export async function runFeed(
     if (entry.reason === "dismiss" || entry.reason === "already_know") excluded.add(entry.paperKey)
   }
   const retrieved = await retrieveRecommendationCandidates(strategy, opts.searchFn, excluded, now)
-  for (const trace of retrieved.retrieval) {
-    const sourceName = { s2: "Semantic Scholar", pubmed: "PubMed", arxiv: "arXiv", openalex: "OpenAlex" }[trace.source] ?? trace.source
-    if (trace.error) warnings.push(sourceName + ": " + trace.error)
+  const retrievalTraces = [...retrieved.retrieval]
+  const appendRetrievalWarnings = (traces: RecommendationRun["retrieval"]) => {
+    for (const trace of traces) {
+      const sourceName = { s2: "Semantic Scholar", pubmed: "PubMed", arxiv: "arXiv", openalex: "OpenAlex" }[trace.source] ?? trace.source
+      if (trace.error) warnings.push(sourceName + ": " + trace.error)
+    }
   }
+  appendRetrievalWarnings(retrieved.retrieval)
   if (!retrieved.candidates.length) {
     throw new Error("No eligible papers were retrieved. Check source availability or adjust your research topics.")
   }
@@ -684,70 +692,123 @@ export async function runFeed(
   let assessmentIncomplete = false
   let assessedCount = 0
   let memoryUnchecked = false
+  let stopLaunching = false
+
+  const isLocalEngine = usesLocalEngine(effectiveSettings)
+  // Local subscription CLI engines incur ~20–30s subprocess cold-start overhead per call,
+  // so deterministically pre-rank retrieved candidates and cap to at most 24 (1–2 batches of 12).
+  // API providers keep the full 50-candidate pool with bounded concurrency 3.
+  const candidatesToAssess = isLocalEngine
+    ? preRankCandidatesForAssessment(retrieved.candidates, topics, now, LOCAL_ENGINE_CANDIDATE_CAP, opts.venueSignals)
+    : retrieved.candidates
   // Evidence pairs add output tokens. Keep the existing completion budget and
   // use smaller batches when learning is active instead of risking truncated JSON.
-  const assessmentBatchSize = planningMemory.length ? 10 : 20
-  const batches: Candidate[][] = []
-  for (let offset = 0; offset < retrieved.candidates.length; offset += assessmentBatchSize) {
-    batches.push(retrieved.candidates.slice(offset, offset + assessmentBatchSize))
-  }
-  const assessmentConcurrency = usesLocalEngine(effectiveSettings) ? 1 : 3
-  const batchOutcomes: Array<{
-    batch: Candidate[]
-    memories: FeedPreferenceMemory[]
-    batchContext: RecommendationContext
-    run: SkillRunResult<{ assessments: Assessment[] }>
-  } | undefined> = new Array(batches.length)
-  let nextBatchIndex = 0
-  let stopLaunching = false
-  const workerCount = Math.min(assessmentConcurrency, batches.length)
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (!stopLaunching) {
-        const batchIndex = nextBatchIndex++
-        if (batchIndex >= batches.length) break
-        const batch = batches[batchIndex]
-        const batchQuery = batch.map(({ paper }) => `${paper.title} ${paper.abstract ?? ""}`).join(" ")
-        const explicitMemories = selectFeedPreferenceMemory(scopedFeedbackEntries, preferences, now, batchQuery)
-        const libraryMemories = derivePositiveLibrarySignals(savedLibraryPapers, scopedFeedbackEntries, preferences, now, batchQuery).memories
-        const memories = mergePreferenceMemories(explicitMemories, libraryMemories)
-        const batchContext = { ...assessmentContext, memories }
-        const run = await runSkill({
-          skill: recommendationAssessmentSkill,
-          input: { context: batchContext, candidates: batch.map((entry) => entry.paper) },
-          ...runOpts,
-        })
-        batchOutcomes[batchIndex] = { batch, memories, batchContext, run }
-        if (run.status === "budget_exceeded") stopLaunching = true
+  const assessmentBatchSize = isLocalEngine
+    ? LOCAL_ENGINE_BATCH_SIZE
+    : planningMemory.length ? 10 : 20
+  const assessmentConcurrency = isLocalEngine ? 1 : 3
+  let totalAssessedCandidates = 0
+
+  const assessCandidatePool = async (pool: Candidate[]) => {
+    if (!pool.length) return
+    totalAssessedCandidates += pool.length
+    const batches: Candidate[][] = []
+    for (let offset = 0; offset < pool.length; offset += assessmentBatchSize) {
+      batches.push(pool.slice(offset, offset + assessmentBatchSize))
+    }
+    const batchOutcomes: Array<{
+      batch: Candidate[]
+      memories: FeedPreferenceMemory[]
+      batchContext: RecommendationContext
+      run: SkillRunResult<{ assessments: Assessment[] }>
+    } | undefined> = new Array(batches.length)
+    let nextBatchIndex = 0
+    const workerCount = Math.min(assessmentConcurrency, batches.length)
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (!stopLaunching) {
+          const batchIndex = nextBatchIndex++
+          if (batchIndex >= batches.length) break
+          const batch = batches[batchIndex]
+          const batchQuery = batch.map(({ paper }) => `${paper.title} ${paper.abstract ?? ""}`).join(" ")
+          const explicitMemories = selectFeedPreferenceMemory(scopedFeedbackEntries, preferences, now, batchQuery)
+          const libraryMemories = derivePositiveLibrarySignals(savedLibraryPapers, scopedFeedbackEntries, preferences, now, batchQuery).memories
+          const memories = mergePreferenceMemories(explicitMemories, libraryMemories)
+          const batchContext = { ...assessmentContext, memories }
+          const run = await runSkill({
+            skill: recommendationAssessmentSkill,
+            input: { context: batchContext, candidates: batch.map((entry) => entry.paper) },
+            ...runOpts,
+          })
+          batchOutcomes[batchIndex] = { batch, memories, batchContext, run }
+          if (run.status === "budget_exceeded") stopLaunching = true
+        }
+      }),
+    )
+    for (const outcome of batchOutcomes) {
+      if (!outcome) {
+        assessmentIncomplete = true
+        continue
       }
-    }),
-  )
-  for (const outcome of batchOutcomes) {
-    if (!outcome) {
-      assessmentIncomplete = true
-      continue
+      const { batch, memories, batchContext, run } = outcome
+      for (const memory of memories) memoryPaperKeys.add(memory.paperKey)
+      costUsd = addCosts(costUsd, run.costUsd)
+      if (run.status !== "ok" || !run.output) {
+        assessmentIncomplete = true
+        continue
+      }
+      const seen = new Set<number>()
+      for (const assessment of run.output.assessments) {
+        if (assessment.index < 0 || assessment.index >= batch.length || seen.has(assessment.index)) continue
+        seen.add(assessment.index)
+        assessedCount++
+        if (memories.length && assessment.memoryMatches === undefined) memoryUnchecked = true
+        const candidate = batch[assessment.index]
+        const venueSignal = opts.venueSignals?.[paperKey(candidate.paper)] ?? deriveVenueSignal(candidate.paper, now)
+        const scored = scoreCandidate(candidate, assessment, batchContext, learnedTopics, now, venueSignal)
+        if (scored && (assessment.memoryMatches?.length ?? 0) > (scored.ranking.memoryEffects?.length ?? 0)) memoryUnchecked = true
+        if (scored) ranked.push(scored)
+      }
+      if (seen.size !== batch.length) assessmentIncomplete = true
     }
-    const { batch, memories, batchContext, run } = outcome
-    for (const memory of memories) memoryPaperKeys.add(memory.paperKey)
-    costUsd = addCosts(costUsd, run.costUsd)
-    if (run.status !== "ok" || !run.output) {
-      assessmentIncomplete = true
-      continue
-    }
-    const seen = new Set<number>()
-    for (const assessment of run.output.assessments) {
-      if (assessment.index >= batch.length || seen.has(assessment.index)) continue
-      seen.add(assessment.index)
-      assessedCount++
-      if (memories.length && assessment.memoryMatches === undefined) memoryUnchecked = true
-      const candidate = batch[assessment.index]
-      const venueSignal = opts.venueSignals?.[paperKey(candidate.paper)] ?? deriveVenueSignal(candidate.paper, now)
-      const scored = scoreCandidate(candidate, assessment, batchContext, learnedTopics, now, venueSignal)
-      if (scored && (assessment.memoryMatches?.length ?? 0) > (scored.ranking.memoryEffects?.length ?? 0)) memoryUnchecked = true
-      if (scored) ranked.push(scored)
-    }
-    if (seen.size !== batch.length) assessmentIncomplete = true
   }
+
+  await assessCandidatePool(candidatesToAssess)
+
+  // If the initial 14-day window had enough raw candidates to skip pre-widening, yet
+  // fewer than 4 papers survived relevance scoring, widen once to 90 days so narrow
+  // disciplines (e.g., biochemistry) are not left with only 1–2 papers.
+  let effectiveOlderFromDate = retrieved.olderFromDate
+  let retrievedCount = retrieved.candidates.length
+  if (effectiveOlderFromDate === null && !stopLaunching && assessedCount > 0 && ranked.length < MIN_RANKED_BEFORE_WIDENING) {
+    const fallbackOlderFromDate = new Date(now.getTime() - WIDENED_LOOKBACK_DAYS * 86_400_000).toISOString().slice(0, 10)
+    const excludedForOlder = new Set(excluded)
+    for (const entry of retrieved.candidates) {
+      excludedForOlder.add(paperKey(entry.paper))
+      for (const kind of ["doi", "arxiv", "pmid", "s2", "openalex"] as const) {
+        const id = entry.paper.ids[kind]
+        if (typeof id === "string" && id.trim()) excludedForOlder.add(`${kind}:${fold(id)}`)
+      }
+      if (entry.paper.title.trim()) excludedForOlder.add(`title:${fold(entry.paper.title)}`)
+    }
+    const olderPass = await retrieveRecommendationCandidates(strategy, opts.searchFn, excludedForOlder, now, {
+      fromDate: fallbackOlderFromDate,
+      skipOlderWidening: true,
+      cap: isLocalEngine ? LOCAL_ENGINE_CANDIDATE_CAP : 30,
+    })
+    effectiveOlderFromDate = fallbackOlderFromDate
+    retrievalTraces.push(...olderPass.retrieval)
+    appendRetrievalWarnings(olderPass.retrieval)
+    if (olderPass.candidates.length > 0) {
+      retrievedCount += olderPass.candidates.length
+      const olderCap = isLocalEngine ? LOCAL_ENGINE_BATCH_SIZE : 20
+      const olderToAssess = isLocalEngine
+        ? preRankCandidatesForAssessment(olderPass.candidates, topics, now, olderCap, opts.venueSignals)
+        : olderPass.candidates.slice(0, olderCap)
+      await assessCandidatePool(olderToAssess)
+    }
+  }
+
   opts.onStage?.("rerank") // Wire-compatible progress; now a deterministic selection step.
   const assessmentFailed = assessedCount === 0
   const assessmentPartial = !assessmentFailed && assessmentIncomplete
@@ -759,12 +820,12 @@ export async function runFeed(
   }
   if (memoryUnchecked) warnings.push("Some preference matches were missing or could not be verified. Only evidence-backed feedback affected scores.")
   if (assessmentPartial) {
-    warnings.push(`AI relevance assessment completed for ${assessedCount} of ${retrieved.candidates.length} candidates. Some papers could not be assessed.`)
+    warnings.push(`AI relevance assessment completed for ${assessedCount} of ${totalAssessedCandidates} candidates. Some papers could not be assessed.`)
   }
   let selected: RecommendedPaper[]
   if (assessmentFailed) {
     warnings.push("AI relevance assessment was unavailable or incomplete. Showing unranked search results; research preferences have not been fully checked.")
-    selected = retrieved.candidates.slice(0, 12).map((candidate) => ({
+    selected = candidatesToAssess.slice(0, 12).map((candidate) => ({
       ...candidate,
       ranking: {
         version: RECOMMENDATION_VERSION, relevance: null, recency: recencyScore(candidate.paper, now),
@@ -785,12 +846,12 @@ export async function runFeed(
       // Empty legacy fields retain old cache/client compatibility without fabricated prose.
       whyThis: "", whyYou: "", whyNow: "", tags: feedTopicLabels(ranking.matchedTopics, paper.fields),
     })),
-    costUsd, strategy, stats: { retrieved: retrieved.candidates.length, ranked: assessedCount },
+    costUsd, strategy, stats: { retrieved: retrievedCount, ranked: assessedCount },
     recommendation: {
       version: RECOMMENDATION_VERSION, preferences, weights: WEIGHTS,
       fromDate: new Date(now.getTime() - FEED_FRESHNESS_DAYS * 86_400_000).toISOString().slice(0, 10),
-      toDate: now.toISOString().slice(0, 10), olderFromDate: retrieved.olderFromDate,
-      warnings: [...new Set(warnings)], retrieval: retrieved.retrieval, learnedTopics,
+      toDate: now.toISOString().slice(0, 10), olderFromDate: effectiveOlderFromDate,
+      warnings: [...new Set(warnings)], retrieval: retrievalTraces, learnedTopics,
       memoryPaperKeys: [...memoryPaperKeys],
       memoryStatus: !preferences.learnFromFeedback ? "off" : !memoryPaperKeys.size ? "none" : memoryUnchecked || assessmentFailed || assessmentPartial ? "incomplete" : "checked",
       fieldPreferences: fieldSelection.fields,

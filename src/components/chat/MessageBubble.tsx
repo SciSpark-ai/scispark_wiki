@@ -25,15 +25,19 @@ export interface MessageBubbleProps {
   onSave: () => void
   saving: boolean
   onToolSelected?: (tool: ToolRef) => void
-  /** Triggered from an empty-KB notice to run Find papers for the preceding user question. */
+  /** Triggered from an empty-KB or clarifier notice to run Find papers for the preceding user question. */
   onFindPapers?: () => void
+  /** Triggered from a tool-clarify notice to answer directly in Discuss mode without tool routing. */
+  onDiscussInChat?: () => void
   findPapersDisabled?: boolean
 }
 
-function detectNoticeKind(message: ChatMessage): "empty-kb" | "empty-project" | null {
+type NoticeKind = "empty-kb" | "empty-project" | "tool-clarify" | "tool-unavailable"
+
+function detectNoticeKind(message: ChatMessage): NoticeKind | null {
   if (message.role !== "assistant") return null
   if (message.noticeKind) return message.noticeKind
-  const text = message.content
+  const text = message.content.trim()
   if (
     /^Your knowledge base is empty\b/i.test(text) ||
     /^You have no saved papers yet\b/i.test(text)
@@ -44,6 +48,18 @@ function detectNoticeKind(message: ChatMessage): "empty-kb" | "empty-project" | 
     /has no (?:paper )?members yet, so there (?:are no project sources|is no project context) to (?:read|answer) from\./i.test(text)
   ) {
     return "empty-project"
+  }
+  if (
+    /^Would you like to discuss this, find papers, or run a research tool\?$/i.test(text) ||
+    /^Several enabled tools share that name\./i.test(text)
+  ) {
+    return "tool-clarify"
+  }
+  if (
+    /^(?:Add a tool from Tools for this research task\.|No enabled tool matches this task\.|This tool (?:is unavailable|changed)\. Open Tools)/i.test(text) ||
+    /\bis unavailable\. Open Tools to enable it\b/i.test(text)
+  ) {
+    return "tool-unavailable"
   }
   return null
 }
@@ -74,7 +90,7 @@ function labelFor(id: string, pageTitleById: Record<string, string>): string {
  * answer still came back), the error rides along as a quiet "Reason:" line
  * underneath it — same pattern as the trending dashboard's `surveyError`.
  */
-export function MessageBubble({ message, pageTitleById, onSave, saving, standaloneReviewIds, onToolSelected, onFindPapers, findPapersDisabled = false }: MessageBubbleProps) {
+export function MessageBubble({ message, pageTitleById, onSave, saving, standaloneReviewIds, onToolSelected, onFindPapers, onDiscussInChat, findPapersDisabled = false }: MessageBubbleProps) {
   const isAssistant = message.role === "assistant"
   // Render old brief messages neutrally without rewriting saved transcripts.
   const content = isAssistant && message.blocks?.some((block) => block.type === "review") && message.content === LEGACY_REVIEW_INTRO
@@ -153,6 +169,51 @@ export function MessageBubble({ message, pageTitleById, onSave, saving, standalo
               className="rounded-pill border border-border-warm px-3 py-1 text-[13px] text-espresso transition-colors hover:bg-card-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-ink"
             >
               Open Home Feed
+            </Link>
+          </div>
+        )}
+
+        {isAssistant && noticeKind === "tool-clarify" && (
+          <div className="mt-3 flex flex-wrap items-center gap-2.5">
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={findPapersDisabled}
+              onClick={() => {
+                if (onDiscussInChat) {
+                  onDiscussInChat()
+                } else if (typeof window !== "undefined") {
+                  window.dispatchEvent(
+                    new CustomEvent("scispark-discuss-clarify", {
+                      detail: { operationId: message.operationId, content: message.content },
+                    }),
+                  )
+                }
+              }}
+            >
+              Discuss in chat
+            </Button>
+            {onFindPapers && (
+              <Button variant="secondary" size="sm" onClick={onFindPapers} disabled={findPapersDisabled}>
+                Find papers
+              </Button>
+            )}
+            <Link
+              href="/tools"
+              className="rounded-pill border border-border-warm px-3 py-1 text-[13px] text-espresso transition-colors hover:bg-card-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-ink"
+            >
+              Open Tools
+            </Link>
+          </div>
+        )}
+
+        {isAssistant && noticeKind === "tool-unavailable" && (
+          <div className="mt-3 flex flex-wrap items-center gap-2.5">
+            <Link
+              href="/tools"
+              className="rounded-pill border border-border-warm px-3 py-1 text-[13px] text-espresso transition-colors hover:bg-card-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-ink"
+            >
+              Open Tools
             </Link>
           </div>
         )}

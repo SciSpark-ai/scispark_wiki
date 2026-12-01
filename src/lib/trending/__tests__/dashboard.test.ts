@@ -8,6 +8,7 @@ import type { TopicGroupFn, TopWorksFn } from "../../papers/node-search"
 import { readRecentEvents } from "../../events/log"
 import {
   runTrendingBoard,
+  balanceBreakoutsByAnchor,
   loadBoard,
   isStale,
   anchorsMatchBoard,
@@ -793,6 +794,100 @@ describe("runTrendingBoard", () => {
       baseOpts({ topWorksFn: topWorksFnFor(corpus), providerOverride: { strong: provider } }),
     )
     expect(board.breakouts.map((b) => b.record.title)).toEqual(["Clean breakout paper"])
+  })
+
+  it("balances breakouts across multiple anchor disciplines so one mega-field cannot consume all 5 slots", async () => {
+    const storage = new MemoryVaultStorage()
+    await seedAnchors(storage, [CS, NEURO])
+    const spec: GroupSpec = {
+      "Computer Science": {
+        recent: [{ key: "CS1", label: "LLM Reasoning", count: 40 }],
+        prior: { CS1: 20 },
+      },
+      Neuroscience: {
+        recent: [{ key: "N1", label: "Auditory Decoding", count: 25 }],
+        prior: { N1: 10 },
+      },
+    }
+    const corpus: FakeWork[] = [
+      { fieldId: CS.id, record: paper({ title: "CS Mega 1", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 757 }) },
+      { fieldId: CS.id, record: paper({ title: "CS Mega 2", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 299 }) },
+      { fieldId: CS.id, record: paper({ title: "CS Mega 3", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 250 }) },
+      { fieldId: CS.id, record: paper({ title: "CS Mega 4", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 200 }) },
+      { fieldId: CS.id, record: paper({ title: "CS Mega 5", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 180 }) },
+      { fieldId: NEURO.id, record: paper({ title: "Neuro Breakout 1", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 45 }) },
+      { fieldId: NEURO.id, record: paper({ title: "Neuro Breakout 2", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 32 }) },
+      { fieldId: NEURO.id, record: paper({ title: "Neuro Breakout 3", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 20 }) },
+    ]
+    const provider = new MockProvider([
+      structured({ topics: [{ key: "CS1", why: "cs" }], crossDisciplineNote: "n" }),
+      structured({ topics: [{ key: "N1", why: "neuro" }], crossDisciplineNote: null }),
+    ])
+    const board = await runTrendingBoard(
+      storage,
+      baseOpts({
+        topicGroupFn: topicGroupFnFor(spec),
+        countFn: countFnFor(spec, 1000, 1000),
+        topWorksFn: topWorksFnFor(corpus),
+        providerOverride: { strong: provider },
+      }),
+    )
+
+    expect(board.breakouts).toHaveLength(5)
+    const titles = board.breakouts.map((b) => b.record.title)
+    // Guaranteed Math.floor(5/2) = 2 Neuroscience slots + 3 highest CS slots, ordered by citations desc.
+    expect(titles).toEqual([
+      "CS Mega 1",
+      "CS Mega 2",
+      "CS Mega 3",
+      "Neuro Breakout 1",
+      "Neuro Breakout 2",
+    ])
+  })
+
+  it("balanceBreakoutsByAnchor handles 3 anchors, deduplication, and empty-anchor fallback cleanly", () => {
+    const shared = paper({ ids: { doi: "10.1/shared" }, title: "Shared Paper", citationCount: 500 })
+    const a1 = paper({ ids: { doi: "10.1/a1" }, title: "A1", citationCount: 400 })
+    const a2 = paper({ ids: { doi: "10.1/a2" }, title: "A2", citationCount: 300 })
+    const b1 = paper({ ids: { doi: "10.1/b1" }, title: "B1", citationCount: 80 })
+    const c1 = paper({ ids: { doi: "10.1/c1" }, title: "C1", citationCount: 20 })
+
+    // 3 anchors: each active anchor gets at least Math.floor(5/3)=1 unique paper, remaining filled by citations.
+    const threeWay = balanceBreakoutsByAnchor([[shared, a1, a2], [shared, b1], [c1]], 5)
+    expect(threeWay.map((p) => p.title)).toEqual(["Shared Paper", "A1", "A2", "B1", "C1"])
+
+    // If one anchor has 0 breakouts, the other anchor fills all available slots.
+    const oneEmpty = balanceBreakoutsByAnchor([[shared, a1, a2], []], 5)
+    expect(oneEmpty.map((p) => p.title)).toEqual(["Shared Paper", "A1", "A2"])
+  })
+
+  it("consults profile.md Research fields during auto-derivation when narrow Active topics have no catalog match (neuro-phd)", async () => {
+    const storage = new MemoryVaultStorage()
+    await storage.write(
+      "profile.md",
+      "# Profile\n\n## Research fields\n\ncomputational neuroscience, auditory neuroscience, 神经科学\n",
+    )
+    const csHijackFn: TopicGroupFn = async () => [
+      { key: CS.id, label: CS.label, count: 9000 },
+      { key: NEURO.id, label: NEURO.label, count: 500 },
+    ]
+    const provider = new MockProvider([structured(BRIEFS_ONE)])
+    const board = await runTrendingBoard(
+      storage,
+      baseOpts({
+        fields: [
+          { slug: "auditory-attention-decoding", label: "auditory attention decoding" },
+          { slug: "eeg-speech-tracking", label: "EEG speech tracking" },
+          { slug: "spiking-neural-networks", label: "spiking neural networks" },
+        ],
+        fieldGroupFn: csHijackFn,
+        providerOverride: { strong: provider },
+      }),
+    )
+
+    expect(board.anchors).toEqual([NEURO])
+    const saved = await loadTrendingSettings(storage)
+    expect(saved.anchors).toEqual([NEURO])
   })
 
   it("re-derives non-overridden anchors when the user's Profile interests change instead of staying locked on CS", async () => {

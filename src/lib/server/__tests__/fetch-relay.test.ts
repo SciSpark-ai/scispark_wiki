@@ -39,7 +39,7 @@ async function readAll(body: ReadableStream<Uint8Array> | null): Promise<string>
 }
 
 describe("RELAY_ALLOWED_HOSTS", () => {
-  it("lists the six allowed publisher/OA domains", () => {
+  it("lists the allowed OA scholarly publisher and repository domains", () => {
     expect(RELAY_ALLOWED_HOSTS).toEqual([
       "arxiv.org",
       "europepmc.org",
@@ -47,6 +47,25 @@ describe("RELAY_ALLOWED_HOSTS", () => {
       "biorxiv.org",
       "medrxiv.org",
       "openalex.org",
+      "frontiersin.org",
+      "escholarship.org",
+      "plos.org",
+      "elifesciences.org",
+      "mdpi.com",
+      "biomedcentral.com",
+      "springeropen.com",
+      "nature.com",
+      "aclanthology.org",
+      "proceedings.mlr.press",
+      "openreview.net",
+      "proceedings.neurips.cc",
+      "hal.science",
+      "zenodo.org",
+      "osf.io",
+      "peerj.com",
+      "jmir.org",
+      "hindawi.com",
+      "wiley.com",
     ])
   })
 })
@@ -633,6 +652,42 @@ describe("handleFetchRelay - SSRF regression vectors", () => {
     })
     expect(unsupportedRes.status).toBe(415)
     expect(unsupportedCancelled).toBe(true)
+  })
+
+  it("allows major OA publisher PDFs and HTML while still blocking lookalike hosts and plaintext http", async () => {
+    for (const url of [
+      "https://www.frontiersin.org/journals/chemical-biology/articles/10.3389/fchbi.2026.1996838/pdf",
+      "https://escholarship.org/content/qt12345/qt12345.pdf",
+      "https://journals.plos.org/plosone/article/file?id=10.1371/journal.pone.0000001&type=printable",
+      "https://elifesciences.org/articles/12345.pdf",
+      "https://openreview.net/pdf?id=abc123",
+    ]) {
+      const fetchFn = vi.fn(async () => textStreamResponse(["%PDF-1.7"], { headers: { "content-type": "application/pdf" } }))
+      const res = await handleFetchRelay(url, "ip-oa-" + url, { fetchFn, ipBuckets: freshBucket() })
+      expect(res.status).toBe(200)
+      expect(res.headers.get("content-type")).toBe("application/pdf")
+      expect(res.headers.get("x-content-type-options")).toBe("nosniff")
+    }
+
+    const htmlFetch = vi.fn(async () => textStreamResponse(["<html><body>OA paper</body></html>"]))
+    const htmlRes = await handleFetchRelay("https://www.frontiersin.org/articles/10.3389/fchbi.2026.1996838/full", "ip-oa-html", {
+      fetchFn: htmlFetch,
+      ipBuckets: freshBucket(),
+    })
+    expect(htmlRes.status).toBe(200)
+    expect(htmlRes.headers.get("content-security-policy")).toBe("sandbox")
+    expect(htmlRes.headers.get("x-frame-options")).toBe("DENY")
+
+    for (const blocked of [
+      "https://evil-frontiersin.org/paper.pdf",
+      "https://escholarship.org.evil.com/paper.pdf",
+      "http://www.frontiersin.org/paper.pdf",
+    ]) {
+      const fetchFn = vi.fn(async () => textStreamResponse(["nope"]))
+      const res = await handleFetchRelay(blocked, "ip-oa-block-" + blocked, { fetchFn, ipBuckets: freshBucket() })
+      expect(res.status).toBe(403)
+      expect(fetchFn).not.toHaveBeenCalled()
+    }
   })
 
   it("allows a figure-rich paper burst (>20, up to 120 requests) on the default localhost bucket", async () => {

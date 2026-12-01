@@ -8,6 +8,11 @@ import { SparkPanel } from "@/components/spark/SparkPanel"
 import { IdeaGallery } from "@/components/spark/IdeaGallery"
 import { PageHeader } from "@/components/ui/PageHeader"
 import { LoadingState } from "@/components/ui/LoadingState"
+import { Button } from "@/components/ui/Button"
+import { listToolsRemote, updateToolVersionRemote } from "@/lib/extensions/client"
+import { toolKey } from "@/lib/extensions/contracts"
+
+const SPARK_TOOL_KEY = toolKey({ packageId: "scispark.builtin", skillId: "idea-spark" })
 
 async function readOpenBundle(): Promise<Bundle> {
   const vault = await getOpenVault()
@@ -33,10 +38,49 @@ function SparkPageContent() {
 
   const [bundle, setBundle] = useState<Bundle | null>(null)
   const [bundleError, setBundleError] = useState<string | null>(null)
+  const [toolDisabled, setToolDisabled] = useState(false)
+  const [enablingTool, setEnablingTool] = useState(false)
+  const [enableError, setEnableError] = useState<string | null>(null)
 
   const refreshBundle = useCallback(async () => {
     setBundle(await readOpenBundle())
     setBundleError(null)
+  }, [])
+
+  useEffect(() => {
+    let alive = true
+    const checkTool = async () => {
+      const library = await listToolsRemote().catch(() => null)
+      if (!alive || !library) return
+      const sparkTool = library.tools.find(
+        (t) => t.ref.packageId === "scispark.builtin" && t.ref.skillId === "idea-spark",
+      )
+      setToolDisabled(Boolean(sparkTool && !sparkTool.enabled))
+    }
+    void checkTool()
+    const listener = () => { void checkTool() }
+    window.addEventListener("scispark-tools-changed", listener)
+    return () => {
+      alive = false
+      window.removeEventListener("scispark-tools-changed", listener)
+    }
+  }, [])
+
+  const handleEnableSpark = useCallback(async () => {
+    setEnablingTool(true)
+    setEnableError(null)
+    try {
+      await updateToolVersionRemote(SPARK_TOOL_KEY, {
+        action: "enable",
+        operationId: crypto.randomUUID(),
+        enabled: true,
+      })
+      setToolDisabled(false)
+    } catch (err) {
+      setEnableError(err instanceof Error ? err.message : "Could not enable Idea Spark.")
+    } finally {
+      setEnablingTool(false)
+    }
   }, [])
 
   useEffect(() => {
@@ -67,7 +111,26 @@ function SparkPageContent() {
       />
 
       <div className="mt-5">
-        <SparkPanel clusterPageIds={clusterPageIds} onIdeaSaved={refreshBundle} />
+        {toolDisabled ? (
+          <div className="max-w-lg rounded-card border border-border-warm bg-light-surface px-5 py-6">
+            <h2 className="font-heading text-[18px] text-espresso tracking-heading-card">
+              Idea Spark is currently off for this profile
+            </h2>
+            <p className="mt-2 text-[13px] text-muted-text tracking-body">
+              Enable Idea Spark to generate quick research seeds and deep idea proposals grounded in your vault.
+            </p>
+            {enableError && (
+              <p role="alert" className="mt-3 text-[13px] text-accent-ink">
+                {enableError}
+              </p>
+            )}
+            <Button onClick={() => void handleEnableSpark()} disabled={enablingTool} className="mt-4">
+              {enablingTool ? "Enabling…" : "Enable Idea Spark"}
+            </Button>
+          </div>
+        ) : (
+          <SparkPanel clusterPageIds={clusterPageIds} onIdeaSaved={refreshBundle} />
+        )}
       </div>
 
       <div className="mt-10">

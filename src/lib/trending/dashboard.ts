@@ -12,11 +12,13 @@ import { paperSlug } from "../wiki/authoring"
 import { loadBundle, type Bundle } from "../vault/bundle"
 import { runSkill } from "../skills/runner"
 import { logEvent } from "../events/log"
-import type { TrackedField } from "./fields"
+import { splitTopics, type TrackedField } from "./fields"
+import { USER_MODEL_PATHS } from "../usermodel/pages"
 import { loadTrendingSettings, saveDerivedAnchors } from "./settings"
 import type { AnchorDiscipline } from "./anchors"
 import {
   deriveAnchorDisciplines,
+  matchCatalogFields,
   openAlexFieldId,
   manualAnchorError,
   interestsFingerprint,
@@ -359,8 +361,23 @@ async function resolveAnchors(
     return settings.anchors
   }
 
+  // When auto-deriving from default profile interests (no explicit Trending
+  // fields override) and narrow active topics don't directly name an OpenAlex
+  // discipline, also read `## Research fields` from `profile.md` so explicit
+  // stated disciplines (e.g. Computational Neuroscience, Psychiatry) anchor
+  // the board instead of letting narrow sub-topics drift to CS/Physics.
+  let derivationLabels = interestLabels
+  const hasExplicitInterestOverride = (settings?.fields?.length ?? 0) > 0
+  const interestMatchesCatalog = interestLabels.some((label) => matchCatalogFields(label).length > 0)
+  if (!hasExplicitInterestOverride && !interestMatchesCatalog) {
+    const profileFields = await readProfileResearchFields(storage)
+    if (profileFields.length > 0) {
+      derivationLabels = [...profileFields, ...interestLabels]
+    }
+  }
+
   const derived = await deriveAnchorDisciplines(
-    interestLabels,
+    derivationLabels,
     opts.fieldGroupFn,
     recentWindow,
   ).catch(() => [] as AnchorDiscipline[])
@@ -532,10 +549,110 @@ async function fetchTopicPapers(
   }
 }
 
+/** Reads `## Research fields` from `profile.md` as discrete labels; fail-soft to `[]`. */
+async function readProfileResearchFields(storage: VaultStorage): Promise<string[]> {
+  try {
+    const raw = await storage.read(USER_MODEL_PATHS.profile)
+    if (!raw) return []
+    const lines = raw.split("\n")
+    const start = lines.findIndex((line) => /^##\s+Research fields\s*$/i.test(line.trim()))
+    if (start < 0) return []
+    const bodyLines: string[] = []
+    for (let i = start + 1; i < lines.length; i++) {
+      if (/^##\s+/.test(lines[i])) break
+      bodyLines.push(lines[i].replace(/^\s*[-*]\s+/, ""))
+    }
+    return splitTopics(bodyLines.join("\n"))
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Balances clean breakout candidates fairly across multiple anchor disciplines:
+ * reserves at least `Math.floor(maxBreakouts / activeAnchorCount)` distinct
+ * breakouts per anchor that returned valid records, then fills remaining slots
+ * globally by citation count (deduping by `paperKey` and returning the final
+ * selection sorted descending by citations).
+ */
+export function balanceBreakoutsByAnchor(
+  perAnchorRecords: readonly (readonly PaperRecord[])[],
+  maxBreakouts = MAX_BREAKOUTS,
+): PaperRecord[] {
+  if (maxBreakouts <= 0) return []
+
+  // Global best record per paperKey so cross-listed papers keep their highest citation count.
+  const bestByKey = new Map<string, PaperRecord>()
+  const normalizedLists: PaperRecord[][] = []
+
+  for (const list of perAnchorRecords) {
+    const anchorSeen = new Map<string, PaperRecord>()
+    for (const record of list) {
+      const key = paperKey(record)
+      const prevGlobal = bestByKey.get(key)
+      if (!prevGlobal || (record.citationCount ?? 0) > (prevGlobal.citationCount ?? 0)) {
+        bestByKey.set(key, record)
+      }
+      const prevLocal = anchorSeen.get(key)
+      if (!prevLocal || (record.citationCount ?? 0) > (prevLocal.citationCount ?? 0)) {
+        anchorSeen.set(key, record)
+      }
+    }
+    const sorted = [...anchorSeen.values()].sort(
+      (a, b) => (b.citationCount ?? 0) - (a.citationCount ?? 0) || (a.title ?? "").localeCompare(b.title ?? ""),
+    )
+    if (sorted.length > 0) normalizedLists.push(sorted)
+  }
+
+  if (normalizedLists.length === 0) return []
+  if (normalizedLists.length === 1) {
+    return normalizedLists[0].slice(0, maxBreakouts)
+  }
+
+  const selected: PaperRecord[] = []
+  const pickedKeys = new Set<string>()
+  const cursors = normalizedLists.map(() => 0)
+  const quotaPerAnchor = Math.max(1, Math.floor(maxBreakouts / normalizedLists.length))
+
+  // Pass 1: round-robin up to `quotaPerAnchor` clean breakouts per active anchor.
+  for (let round = 0; round < quotaPerAnchor && selected.length < maxBreakouts; round++) {
+    for (let i = 0; i < normalizedLists.length && selected.length < maxBreakouts; i++) {
+      const list = normalizedLists[i]
+      while (cursors[i] < list.length) {
+        const candidate = list[cursors[i]++]
+        const key = paperKey(candidate)
+        if (pickedKeys.has(key)) continue
+        pickedKeys.add(key)
+        selected.push(bestByKey.get(key) ?? candidate)
+        break
+      }
+    }
+  }
+
+  // Pass 2: fill any remaining slots globally by highest citation count.
+  if (selected.length < maxBreakouts) {
+    const remaining = [...bestByKey.entries()]
+      .filter(([key]) => !pickedKeys.has(key))
+      .map(([, record]) => record)
+      .sort(
+        (a, b) => (b.citationCount ?? 0) - (a.citationCount ?? 0) || (a.title ?? "").localeCompare(b.title ?? ""),
+      )
+    for (const record of remaining) {
+      if (selected.length >= maxBreakouts) break
+      selected.push(record)
+    }
+  }
+
+  return selected.sort(
+    (a, b) => (b.citationCount ?? 0) - (a.citationCount ?? 0) || (a.title ?? "").localeCompare(b.title ?? ""),
+  )
+}
+
 /**
  * Breakout papers: the most-cited papers published across the anchor
  * disciplines in the last BREAKOUT_WINDOW_DAYS — one request per anchor,
- * merged, deduped and re-ranked.
+ * filtered, deduped, and balanced fairly across anchor disciplines so a single
+ * high-citation-density field cannot consume all slots.
  *
  * Uses the same canonical primary-field filter as the counts and topic groups,
  * without additionally requiring the field name to appear in the paper text.
@@ -553,10 +670,11 @@ async function retrieveBreakouts(
 ): Promise<PaperRecord[]> {
   const fromDate = shiftIsoDate(recentWindow.toDate, -BREAKOUT_WINDOW_DAYS)
   const fromYear = Number(fromDate.slice(0, 4))
-  const merged = new Map<string, PaperRecord>()
+  const perAnchorClean: PaperRecord[][] = []
 
   for (const anchor of anchors) {
     const fieldId = openAlexFieldId(anchor)
+    const clean: PaperRecord[] = []
     try {
       const records = await opts.topWorksFn({
         fieldId,
@@ -571,18 +689,15 @@ async function retrieveBreakouts(
         if (feedExclusionReason(record) !== null) continue
         if (isNonResearchBreakoutType(record.publicationTypes)) continue
         if (typeof record.year === "number" && Number.isFinite(fromYear) && record.year < fromYear) continue
-        const key = paperKey(record)
-        const existing = merged.get(key)
-        if (!existing || (existing.citationCount ?? 0) < record.citationCount) merged.set(key, record)
+        clean.push(record)
       }
     } catch (err) {
       console.warn(`[trending] breakout retrieval failed for "${anchor.label}":`, err)
     }
+    perAnchorClean.push(clean)
   }
 
-  return [...merged.values()]
-    .sort((a, b) => (b.citationCount ?? 0) - (a.citationCount ?? 0))
-    .slice(0, MAX_BREAKOUTS)
+  return balanceBreakoutsByAnchor(perAnchorClean, MAX_BREAKOUTS)
 }
 
 /** `date` (YYYY-MM-DD) shifted by whole days, back as YYYY-MM-DD. */

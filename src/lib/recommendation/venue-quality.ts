@@ -7,6 +7,12 @@ const CHINESE_CAMPUS_JOURNAL_RE =
 const ENGLISH_CAMPUS_OR_STUDENT_RE =
   /\b(?:(?:student|undergraduate|campus|collegiate|high\s+school|youth)\s+(?:journal|review|research|proceedings|bulletin|magazine|digest)|journal\s+of\s+(?:student|undergraduate)\b|(?:university|college)\s+(?:bulletin|student\s+journal|campus\s+journal|working\s+papers?)|proceedings\s+of\s+the\s+(?:student|undergraduate|campus))\b/i
 
+const DISSERTATION_TYPE_RE =
+  /\b(?:dissertation|thesis|theses|doctoral\s+dissertation|master'?s?\s+thesis|phd\s+thesis)\b/i
+
+const DISSERTATION_REPO_RE =
+  /\b(?:escholarship|proquest\s+dissertations?|pqdt|dspace|digital\s+commons|institutional\s+repository|university\s+repository|dissertations?\s+(?:and|&)\s+theses|thesis\s+repository|theses\.fr|ethos|dart-europe|oatd)\b/i
+
 const MAJOR_PREPRINT_SERVERS: Array<{ pattern: RegExp; label: string; url: string }> = [
   { pattern: /\barxiv\b/i, label: "arXiv", url: "https://arxiv.org" },
   { pattern: /\bbiorxiv\b/i, label: "bioRxiv", url: "https://www.biorxiv.org" },
@@ -37,6 +43,27 @@ function matchMajorPreprint(paper: PaperRecord): { label: string; url: string } 
   return null
 }
 
+/**
+ * True when a record is a dissertation/thesis (via upstream `publicationTypes`
+ * or `sourceType`) or comes from an institutional thesis/repository archive
+ * (e.g., eScholarship, ProQuest Dissertations, DSpace) without peer-reviewed
+ * journal standing or major preprint-server provenance.
+ */
+export function isDissertationOrThesis(paper: PaperRecord): boolean {
+  if (paper.publicationTypes?.some((t) => DISSERTATION_TYPE_RE.test(t))) return true
+  if (paper.sourceQuality?.sourceType && DISSERTATION_TYPE_RE.test(paper.sourceQuality.sourceType)) return true
+
+  const venue = paper.venue?.trim()
+  if (!venue || !DISSERTATION_REPO_RE.test(venue)) return false
+  if (matchMajorPreprint(paper)) return false
+
+  const isPeerReviewedJournal =
+    (paper.sourceQuality?.sourceType === "journal" && paper.sourceQuality?.isCore === true) ||
+    ((paper.source === "pubmed" || Boolean(paper.ids.pmid)) &&
+      !(paper.publicationTypes?.some((t) => /preprint/i.test(t)) ?? false))
+  return !isPeerReviewedJournal
+}
+
 function formatOpenAlexMetricSummary(parts: string[]): string {
   return parts.length > 0 ? parts.join(", ") : "OpenAlex source metadata"
 }
@@ -54,6 +81,24 @@ export function deriveVenueSignal(paper: PaperRecord, now: Date): VenueSignal | 
   const sq = paper.sourceQuality
   const campusBulletin = isCampusOrStudentBulletin(paper.venue)
   const preprint = matchMajorPreprint(paper)
+
+  // 0. Dissertations, theses, and institutional thesis archives without peer-reviewed journal standing.
+  // Ranked below peer-reviewed journals (75–95) and recognized open preprint servers (65).
+  if (isDissertationOrThesis(paper)) {
+    const hasExplicitType =
+      (paper.publicationTypes?.some((t) => DISSERTATION_TYPE_RE.test(t)) ?? false) ||
+      Boolean(sq?.sourceType && DISSERTATION_TYPE_RE.test(sq.sourceType))
+    return {
+      score: 28,
+      source: sq ? "OpenAlex" : "Venue standing check",
+      metric: hasExplicitType
+        ? "Dissertation or thesis (not a peer-reviewed journal)"
+        : "Institutional repository archive (not a peer-reviewed journal)",
+      year,
+      cohort: "dissertation",
+      url: "https://openalex.org/sources",
+    }
+  }
 
   // 1. OpenAlex quantitative source standing (takes precedence when present on a journal/conference).
   if (sq) {

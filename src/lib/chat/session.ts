@@ -31,8 +31,8 @@ export interface ChatMessage {
   truncatedPageIds?: string[]
   /** Assistant only: deterministic system/guidance notice (never saveable as a KB query page). */
   systemNotice?: boolean
-  /** Assistant only: structured kind for actionable empty-state notices. */
-  noticeKind?: "empty-kb" | "empty-project"
+  /** Assistant only: structured kind for actionable empty-state or routing notices. */
+  noticeKind?: "empty-kb" | "empty-project" | "tool-clarify" | "tool-unavailable"
   /** Assistant only: set when the answer failed; carries the real reason. */
   error?: string
 }
@@ -139,7 +139,11 @@ function isChatMessageShape(value: unknown): value is ChatMessage {
     (v.skippedPageIds === undefined || isStringArray(v.skippedPageIds)) &&
     (v.truncatedPageIds === undefined || isStringArray(v.truncatedPageIds)) &&
     isOptionalBoolean(v.systemNotice) &&
-    (v.noticeKind === undefined || v.noticeKind === "empty-kb" || v.noticeKind === "empty-project") &&
+    (v.noticeKind === undefined ||
+      v.noticeKind === "empty-kb" ||
+      v.noticeKind === "empty-project" ||
+      v.noticeKind === "tool-clarify" ||
+      v.noticeKind === "tool-unavailable") &&
     isOptionalString(v.error)
   )
 }
