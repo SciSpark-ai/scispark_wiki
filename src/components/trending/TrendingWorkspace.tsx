@@ -6,9 +6,18 @@ import { MAX_LEADERBOARD_TOPICS } from "@/lib/trending/topics"
 import { openAlexSubfield } from "@/lib/trending/openalex-subfields"
 import { Leaderboard } from "./Leaderboard"
 import { BreakoutPapers } from "./BreakoutPapers"
+import { Button } from "@/components/ui/Button"
 
 /** Presentation-only filters: no requests, preference writes or re-ranking. */
-export function TrendingWorkspace({ board }: { board: TrendingBoard }) {
+export function TrendingWorkspace({
+  board,
+  autoSelected = false,
+  onChangeFields,
+}: {
+  board: TrendingBoard
+  autoSelected?: boolean
+  onChangeFields?: () => void
+}) {
   const [field, setField] = useState<string | null>(null)
   const [expandedKey, setExpandedKey] = useState<string | null>(null)
   const selected = board.anchors.find((anchor) => anchor.id === field)
@@ -27,6 +36,18 @@ export function TrendingWorkspace({ board }: { board: TrendingBoard }) {
           </button>
         ))}
       </div>
+      {autoSelected && board.anchors.length > 0 && (
+        <div className="mt-3 flex flex-wrap items-center gap-2.5">
+          <span className="inline-flex items-center rounded-badge border border-border-warm bg-card-surface px-2.5 py-1 text-[12px] font-medium text-secondary-dark">
+            Auto-selected from your profile
+          </span>
+          {onChangeFields && (
+            <Button variant="secondary" size="sm" onClick={onChangeFields}>
+              Change fields
+            </Button>
+          )}
+        </div>
+      )}
       {board.topicCoverage !== "per-field" && board.anchors.length > 1 && (!selected || topics.length > 0) && (
         <p role="status" className="mt-3 text-[13px] leading-relaxed text-secondary-dark">
           Refresh to update all fields.

@@ -1,6 +1,7 @@
 "use client"
 
 import Link from "next/link"
+import { X } from "lucide-react"
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import type { SurfaceSelection } from "./HtmlSurface"
 import SelectionBubble from "./SelectionBubble"
@@ -18,6 +19,12 @@ import { openSelectionNote } from "@/components/notes/selection-note-request"
  * context to Sparky (already truncated here, per
  * the chat request limits). */
 const SURROUND_RADIUS = 800
+/** Auto-dismiss delay for the "Idea captured." toast. */
+const CAPTURE_NOTICE_MS = 6000
+/** Custom event dispatched on `document` when another chrome control (such as
+ * `CompanionMascot`, which stops mousedown propagation) wants to dismiss the
+ * active selection bubble cleanly. */
+export const DISMISS_SELECTION_EVENT = "scispark-dismiss-selection"
 
 function computeSurroundingText(text: string, start: number, end: number): string {
   const from = Math.max(0, start - SURROUND_RADIUS)
@@ -31,9 +38,11 @@ export interface AskableSurfaceRenderProps {
   pendingSelection: SurfaceSelection | null
   /** Wire directly onto an `HtmlSurface`'s `onSelectionChange`. */
   onHtmlSelectionChange: (selection: SurfaceSelection | null) => void
-  /** Wire directly onto a `PdfSurface`'s `onSelect`. */
+  /** Wire directly onto a `PdfSurface`'s `onSelect` (legacy non-null callback). */
   onPdfSelect: (start: number, end: number, selectedText: string) => void
-
+  /** Wire directly onto a `PdfSurface`'s `onSelectionChange` (handles both
+   * selections and `null` dismissal clears). */
+  onPdfSelectionChange: (selection: SurfaceSelection | null) => void
 }
 
 export interface AskableSurfaceProps {
@@ -110,12 +119,45 @@ export default function AskableSurface({
     surfaceTextRef.current = surfaceText
   }, [surfaceText])
 
+  const pendingSelectionRef = useRef(pendingSelection)
+  useEffect(() => {
+    pendingSelectionRef.current = pendingSelection
+  }, [pendingSelection])
+
   const clearSelection = useCallback(() => {
     window.getSelection()?.removeAllRanges()
     setPendingSelection(null)
   }, [])
 
+  // Dismiss SelectionBubble when another chrome control (e.g. CompanionMascot)
+  // dispatches "scispark-dismiss-selection" on document.
+  useEffect(() => {
+    function handleDismissSelection() {
+      if (pendingSelectionRef.current) {
+        clearSelection()
+      } else {
+        setPendingSelection(null)
+      }
+    }
+    document.addEventListener(DISMISS_SELECTION_EVENT, handleDismissSelection)
+    return () => document.removeEventListener(DISMISS_SELECTION_EVENT, handleDismissSelection)
+  }, [clearSelection])
+
+  // Auto-dismiss the "Idea captured." toast after a brief delay, cleaning up
+  // the timer on manual dismissal, replacement, or unmount.
+  useEffect(() => {
+    if (!captureNotice) return
+    const timer = window.setTimeout(() => {
+      setCaptureNotice(null)
+    }, CAPTURE_NOTICE_MS)
+    return () => window.clearTimeout(timer)
+  }, [captureNotice])
+
   const onHtmlSelectionChange = useCallback((selection: SurfaceSelection | null) => {
+    setPendingSelection(selection)
+  }, [])
+
+  const onPdfSelectionChange = useCallback((selection: SurfaceSelection | null) => {
     setPendingSelection(selection)
   }, [])
 
@@ -123,13 +165,15 @@ export default function AskableSurface({
     // pdf.js's own native selection is still live at this point (this fires
     // synchronously from PdfSurface's mouseup handler), so the same rect the
     // browser is showing can still be read here for the bubble's position.
-    const rect = window.getSelection()?.getRangeAt(0)?.getBoundingClientRect()
+    const nativeSelection = window.getSelection()
+    const rect = nativeSelection && nativeSelection.rangeCount > 0 ? nativeSelection.getRangeAt(0).getBoundingClientRect() : undefined
     setPendingSelection({
       start,
       end,
       text: selectedText,
       rectTop: rect?.top ?? 0,
       rectLeft: rect?.left ?? 0,
+      rectBottom: rect?.bottom,
     })
   }, [])
 
@@ -191,7 +235,7 @@ export default function AskableSurface({
 
   return (
     <>
-      {children({ pendingSelection, onHtmlSelectionChange, onPdfSelect })}
+      {children({ pendingSelection, onHtmlSelectionChange, onPdfSelect, onPdfSelectionChange })}
 
       <SelectionBubble
         selection={pendingSelection}
@@ -220,11 +264,26 @@ export default function AskableSurface({
       )}
 
       {captureNotice && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 border border-border-warm rounded-btn bg-espresso text-white px-4 py-2 text-[13px] shadow-lg flex items-center gap-2 z-50">
-          Idea captured.
-          <Link href={wikiHref(captureNotice.path)} className="text-accent-ink-hover font-medium">
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-6 left-1/2 -translate-x-1/2 border border-border-warm rounded-btn bg-light-surface text-espresso px-4 py-2 text-[13px] shadow-lg flex items-center gap-2.5 z-50"
+        >
+          <span>Idea captured.</span>
+          <Link
+            href={wikiHref(captureNotice.path)}
+            className="text-accent-ink hover:text-accent-ink-hover underline underline-offset-2 font-medium transition-colors"
+          >
             View note
           </Link>
+          <button
+            type="button"
+            onClick={() => setCaptureNotice(null)}
+            aria-label="Dismiss notice"
+            className="ml-0.5 inline-flex h-6 w-6 items-center justify-center rounded-pill text-muted-text hover:bg-card-surface hover:text-espresso transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
         </div>
       )}
     </>

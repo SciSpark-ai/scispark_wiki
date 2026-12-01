@@ -37,14 +37,16 @@ export async function nativeAttempt(provider: LLMProvider, model: string, reques
   const selection = run.model.tierModels[tier], subscription = run.model.engine !== "api"
   if (model !== selection.model || provider.id !== selection.provider || (provider.billingMode === "subscription") !== subscription) throw new Error("Native provider does not match the captured model")
   const quote = run.model.scopedPrices?.[tier]
-  if (!subscription && !rates && (!quote || !matchesPrice(quote, { ...selection, baseUrl: modelEndpoint(selection) }))) throw new Error("Configure pricing for the captured native model")
+  if (!subscription && quote && !matchesPrice(quote, { ...selection, baseUrl: modelEndpoint(selection) })) throw new Error("Configure pricing for the captured native model")
+  if (!subscription && !rates && !quote && ledger !== "meter") throw new Error("Configure pricing for the captured native model")
   const prices = rates ?? quote?.rates
-  const cost = (result: LLMResult) => subscription ? null : priceTokenUsage(result.usage, prices!)
+  const unpriced = !subscription && !prices
+  const cost = (result: LLMResult) => (subscription || !prices) ? null : priceTokenUsage(result.usage, prices)
   const used = await getRunUsage(scope.ctx, scope.runId)
   const activeSeconds = Math.min(run.model.timeoutSeconds ?? 180, run.allowance.activeSeconds - used.activeSeconds - used.heldActiveSeconds)
   const inputHash = createHash("sha256").update(JSON.stringify({ model, messages: request.messages, jsonSchema: request.jsonSchema })).digest("hex")
-  const reservedUsd = subscription ? null : reserveTokenCost(Buffer.byteLength(JSON.stringify({ ...request, signal: undefined }), "utf8") + 4096, request.maxTokens ?? 4096, prices!)
-  if (ledger === "meter" && !subscription) await checkBudget(new Meter(scope.ctx.storage), await nativeSettings(scope.ctx.storage, undefined, tier), reservedUsd!)
+  const reservedUsd = (subscription || !prices) ? null : reserveTokenCost(Buffer.byteLength(JSON.stringify({ ...request, signal: undefined }), "utf8") + 4096, request.maxTokens ?? 4096, prices)
+  if (ledger === "meter" && !subscription) await checkBudget(new Meter(scope.ctx.storage), await nativeSettings(scope.ctx.storage, undefined, tier), reservedUsd ?? 0)
   // This proof precedes the root reservation. A failed preparation publication
   // can never strand a root hold with no native reference. Old links default to
   // dispatching, so missing history is never interpreted as a refund authority.
@@ -70,8 +72,10 @@ export async function nativeAttempt(provider: LLMProvider, model: string, reques
       signal.throwIfAborted()
     }
     const value = await work({ ...request, singleAttempt: true, signal: request.signal ? AbortSignal.any([request.signal, signal]) : signal }, cost, reservation.day, enterDispatch)
-    if (ledger === "meter") await recordReservation({ ...reservation, costUsd: cost(value), state: subscription || cost(value) !== null ? "settled" : "reserved" })
-    return { value, result: { modelCalls: 1, commandCalls: 0, activeSeconds: 0, costUsd: cost(value),
-      outcome: subscription || cost(value) !== null ? "known" : "unknown", usage: value.usage, financialLedgerRef: { ledger, attemptId: id } } }
+    const charged = cost(value)
+    const settledKnown = subscription || unpriced || charged !== null
+    if (ledger === "meter") await recordReservation({ ...reservation, costUsd: charged, state: settledKnown ? "settled" : "reserved" })
+    return { value, result: { modelCalls: 1, commandCalls: 0, activeSeconds: 0, costUsd: charged,
+      outcome: settledKnown ? "known" : "unknown", usage: value.usage, financialLedgerRef: { ledger, attemptId: id } } }
   }, request.signal)
 }

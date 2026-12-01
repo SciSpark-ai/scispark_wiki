@@ -105,4 +105,63 @@ describe("ConnectAiCard first-run handoff", () => {
     expect(host.textContent).not.toContain("Connected —")
     act(() => root.unmount()); host.remove()
   })
+
+  it("does not wipe baseUrls.openrouter when saving a non-OpenRouter provider", async () => {
+    const { host, root } = mount(<ConnectAiCard />)
+    await act(async () => { await Promise.resolve() })
+    enter(host.querySelector('input[type="password"]') as HTMLInputElement, "sk-ant-test")
+    await act(async () => Array.from(host.querySelectorAll("button")).find((button) => button.textContent?.includes("Save & test connection"))?.click())
+    const sent = patchSettingsMock.mock.calls[0][0]
+    expect(sent.baseUrls).toBeUndefined()
+
+    act(() => Array.from(host.querySelectorAll("button")).find((button) => button.textContent === "OpenAI")?.click())
+    enter(host.querySelector('input[type="password"]') as HTMLInputElement, "sk-openai-test")
+    await act(async () => Array.from(host.querySelectorAll("button")).find((button) => button.textContent?.includes("Save & test connection"))?.click())
+    const openAiSent = patchSettingsMock.mock.calls[1][0]
+    expect(openAiSent.baseUrls).toEqual({ openai: "" })
+    expect(openAiSent.baseUrls).not.toHaveProperty("openrouter")
+    act(() => root.unmount()); host.remove()
+  })
+
+  it("requires non-empty strong and fast models on named providers", async () => {
+    loadSettingsMock.mockResolvedValue({
+      keys: { anthropic: { present: true } },
+      tierModels: {
+        fast: { provider: "anthropic", model: "claude-haiku-4-5" },
+        strong: { provider: "anthropic", model: "claude-sonnet-5" },
+      },
+      baseUrls: {},
+    })
+    const { host, root } = mount(<ConnectAiCard />)
+    await act(async () => { await Promise.resolve() })
+    const saveBtn = () => Array.from(host.querySelectorAll("button")).find((button) => button.textContent?.includes("Save & test connection"))!
+    expect(saveBtn().disabled).toBe(false)
+    act(() => Array.from(host.querySelectorAll("button")).find((button) => button.textContent?.includes("Advanced — models"))?.click())
+    const inputs = Array.from(host.querySelectorAll('input:not([type="password"])')) as HTMLInputElement[]
+    expect(inputs).toHaveLength(2)
+    enter(inputs[1], "   ")
+    expect(saveBtn().disabled).toBe(true)
+    expect(host.textContent).toContain("Enter both a strong model and a fast model")
+    enter(inputs[1], "claude-haiku-4-5")
+    expect(saveBtn().disabled).toBe(false)
+    act(() => root.unmount()); host.remove()
+  })
+
+  it("clarifies when Other custom URL would reuse an existing saved OpenAI key", async () => {
+    loadSettingsMock.mockResolvedValue({
+      keys: { openai: { present: true } },
+      tierModels: {
+        fast: { provider: "openai", model: "gpt-4o-mini" },
+        strong: { provider: "openai", model: "gpt-4o" },
+      },
+      baseUrls: {},
+    })
+    const { host, root } = mount(<ConnectAiCard />)
+    await act(async () => { await Promise.resolve() })
+    act(() => Array.from(host.querySelectorAll("button")).find((button) => button.textContent === "Other")?.click())
+    expect(host.textContent).toContain("Custom endpoints share the OpenAI API key slot")
+    enter(host.querySelector('input[type="password"]') as HTMLInputElement, "sk-custom-key")
+    expect(host.textContent).not.toContain("Custom endpoints share the OpenAI API key slot")
+    act(() => root.unmount()); host.remove()
+  })
 })

@@ -143,6 +143,10 @@ export function scoreCandidate(
   }
   // Never persist rejected model matches as if they were applied preferences.
   if (assessment.memoryMatches) assessment.memoryMatches = memoryEffects.map(({ paperKey, facet, effect, match, candidateEvidence, memoryEvidence }) => ({ paperKey, facet, effect, match, candidateEvidence, memoryEvidence }))
+  if (assessment.whyMatch !== undefined) {
+    const trimmed = assessment.whyMatch.trim()
+    assessment.whyMatch = trimmed.length > 0 ? trimmed.slice(0, 260) : undefined
+  }
   const total = round(Math.max(0, Math.min(100, relevance * .7 + (recency ?? 0) * .2 + (venue?.score ?? 50) * .1 + feedbackAdjustment)))
   return { ...candidate, ranking: {
     version: RECOMMENDATION_VERSION, relevance, recency, venue, feedbackAdjustment, total, assessment,

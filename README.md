@@ -4,9 +4,9 @@
 
 <img src="docs/assets/readme/brand-banner.png" alt="SciSpark — Discover. Connect. Explore." width="100%">
 
-### Discover papers. Connect knowledge. Develop ideas.
+### Your research home for the AI era.
 
-**SciSpark is a local-first, modular workspace for reading papers, building knowledge, and doing research.**
+**SciSpark is a modular academic research workspace that keeps your papers, conversations, and knowledge together—with the tools and AI models you choose.**
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-716559?style=flat-square)](LICENSE)
 [![Status: Developer preview](https://img.shields.io/badge/status-developer_preview-EA6B28?style=flat-square)](#current-status)
@@ -19,13 +19,16 @@
 
 ---
 
-Follow your research interests, understand papers with Sparky, and turn what you
-learn into a connected knowledge base. Return to your sources and conversations
-as new questions take shape.
+Our vision is a Zotero-like research engine for the AI era: a lasting home for
+your research, with tools, skills, and AI models you can choose and change.
 
-Your papers, conversations, and saved results stay together in a local vault.
-The core workspace is ready by default. Extend it with optional research tools,
-supported open-source workflows, and your own academic skills.
+Start with a personalized feed, paper digests, Sparky chat, and a linked wiki and
+graph. Choose the tools, supported academic skills, and AI models that help you
+research more efficiently. Customize your workflow as your needs evolve.
+
+SciSpark provides the shared foundation: your papers, conversations, saved
+results, and knowledge stay together in a local vault. Projects, History, and
+shared progress tracking keep your work organized and easy to pick up again.
 
 ## Core workspace
 
@@ -99,7 +102,7 @@ Use **Add tools** to review and import supported research workflows from:
 - A local folder or ZIP, including skills you downloaded or wrote yourself.
 - Skills already installed in Codex, Claude Code, or another agent.
 
-For installed agent skills, **Find installed skills** asks permission to inspect
+For installed agent skills, choose **Installed agents** under **Add tools**. SciSpark asks permission to inspect
 selected locations. You choose which skills to import into the current profile.
 SciSpark does not copy the agent's credentials or unrelated hooks. Discovery and
 import do not start a research run.
@@ -109,7 +112,7 @@ before confirming an import. Compatibility is checked separately: downloading a
 tool or finding its `SKILL.md` does not make it runnable. Tools use SciSpark's shared
 chat, results, and wiki surfaces; arbitrary third-party frontend pages are not supported.
 
-The catalog includes reviewed integrations for OpenCite and a multi-skill
+**Add tools** includes reviewed integrations for OpenCite and a multi-skill
 literature-review workflow from `neuromechanist/research-skills`. The latter
 requires the exact OpenCite dependency to be imported separately. Their current
 execution limits are described under [Current status](#current-status).

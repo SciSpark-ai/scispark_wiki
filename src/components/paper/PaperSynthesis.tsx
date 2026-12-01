@@ -17,19 +17,22 @@ export interface PaperSynthesisProps {
    * it tries, see `prepareFiles` in src/lib/skills/ingest.ts), so the LLM
    * only ever integrates the paper into OTHER wiki pages, never this one. */
   page: WikiPage
+  /** Strip `## Digest` when `PaperDigestView` is already shown above so ingested
+   * papers never display the digest twice. */
+  hideDigest?: boolean
 }
 
 /**
- * Drops the leading `# title` heading and the `## Abstract` section from an
- * ingested paper page's body. The paper page already renders
- * the title and original abstract separately, so including them here
- * would duplicate them. Every other
- * section — `## Digest`, `## Links`, and anything else — is left untouched,
- * since those are the genuinely-new content this component exists to show.
+ * Drops the leading `# title` heading, the `## Abstract` section, and
+ * (when `options.stripDigest` is true because `PaperDigestView` is already
+ * shown above) the `## Digest` section from an ingested paper page's body.
  * Pure function, no rendering — kept separate from PaperSynthesis so it can
  * be unit tested directly (see `__tests__/stripRedundantSynthesisSections.test.ts`).
  */
-export function stripRedundantSynthesisSections(body: string): string {
+export function stripRedundantSynthesisSections(
+  body: string,
+  options?: { stripDigest?: boolean },
+): string {
   const lines = body.split("\n")
   let i = 0
   // A leading H1 ("# ...", not "## ..." — the whitespace-after-single-hash
@@ -40,17 +43,21 @@ export function stripRedundantSynthesisSections(body: string): string {
     while (i < lines.length && lines[i].trim() === "") i++
   }
 
+  const stripDigest = options?.stripDigest === true
+  const isRedundantHeading = (line: string) =>
+    /^##\s+Abstract\s*$/i.test(line) || (stripDigest && /^##\s+Digest\s*$/i.test(line))
+
   const kept: string[] = []
-  let skippingAbstract = false
+  let skipping = false
   for (; i < lines.length; i++) {
     const line = lines[i]
-    if (/^##\s+Abstract\s*$/i.test(line)) {
-      skippingAbstract = true
+    if (isRedundantHeading(line)) {
+      skipping = true
       continue
     }
-    if (skippingAbstract) {
+    if (skipping) {
       if (/^##\s+/.test(line)) {
-        skippingAbstract = false
+        skipping = false
       } else {
         continue
       }
@@ -58,13 +65,13 @@ export function stripRedundantSynthesisSections(body: string): string {
     kept.push(line)
   }
 
-  return kept.join("\n").trim()
+  return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim()
 }
 
 /**
  * Ingested-state content for `/paper/[key]`: the wiki page's own body,
- * trimmed of its redundant title/abstract (see `stripRedundantSynthesisSections`
- * — PaperHeader above already shows both) and rendered read-only (reusing
+ * trimmed of its redundant title/abstract (and digest when `PaperDigestView`
+ * is already rendered above) and rendered read-only (reusing
  * the wiki editor's preview path — `renderMarkdown`/`preprocessWikilinks`,
  * so `[[wikilinks]]` resolve to real titles/hrefs against `bundle` exactly
  * like `/wiki/[...id]` does), plus its Backlinks and a quiet "Edit in wiki
@@ -72,8 +79,8 @@ export function stripRedundantSynthesisSections(body: string): string {
  * untrimmed body). Display only — editing happens on `/wiki/<type>/<slug>`,
  * not here.
  */
-export function PaperSynthesis({ bundle, page }: PaperSynthesisProps) {
-  const body = stripRedundantSynthesisSections(page.body)
+export function PaperSynthesis({ bundle, page, hideDigest = false }: PaperSynthesisProps) {
+  const body = stripRedundantSynthesisSections(page.body, { stripDigest: hideDigest })
   return (
     <div className="mt-4">
       {body && <Card className="p-5">{renderMarkdown(preprocessWikilinks(body, bundle))}</Card>}

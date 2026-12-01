@@ -61,7 +61,7 @@ export function ProjectMembershipControl({ pageId }: { pageId: string }) {
         Project membership
       </div>
       {load.status === "loading" && <p className="mt-2 text-[12px] text-muted-text">Loading projects…</p>}
-      {load.status === "error" && <p className="mt-2 text-[12px] text-red-700">{load.message} <button type="button" onClick={() => void reload()} className="text-accent-ink">Retry</button></p>}
+      {load.status === "error" && <p role="alert" className="mt-2 text-[12px] text-accent-ink">{load.message} <button type="button" onClick={() => void reload()} className="text-accent-ink underline">Retry</button></p>}
       {load.status === "ready" && load.projects.length === 0 && <p className="mt-2 text-[12px] text-muted-text">No projects yet. <Link href="/projects" className="text-accent-ink">Create one</Link></p>}
       {load.status === "ready" && load.projects.length > 0 && (
         <div className="mt-3 flex flex-wrap gap-2">

@@ -6,11 +6,18 @@ export function isSafeVaultRelativePath(path: string): boolean {
     path.trim() !== path ||
     path.startsWith("/") ||
     path.includes("\\") ||
-    /^[A-Za-z]:[\\/]/.test(path) ||
+    path.includes(":") ||
+    /^[A-Za-z]:/.test(path) ||
     /[\u0000-\u001F\u007F]/.test(path)
   ) {
     return false
   }
   const segments = path.split("/")
-  return segments.every((segment) => segment !== "" && segment !== "." && segment !== "..")
+  return segments.every(
+    (segment) =>
+      segment !== "" &&
+      segment !== "." &&
+      segment !== ".." &&
+      !/[. ]$/.test(segment),
+  )
 }

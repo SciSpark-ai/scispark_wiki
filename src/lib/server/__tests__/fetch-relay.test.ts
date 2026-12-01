@@ -103,7 +103,7 @@ describe("handleFetchRelay", () => {
     expect(fetchFn).not.toHaveBeenCalled()
   })
 
-  it("rejects http for a non-export.arxiv.org host (403)", async () => {
+  it("rejects plaintext http for an allowlisted host (403)", async () => {
     const fetchFn = vi.fn(async () => textStreamResponse(["nope"]))
     const res = await handleFetchRelay("http://arxiv.org/x", "ip6", {
       fetchFn,
@@ -113,13 +113,20 @@ describe("handleFetchRelay", () => {
     expect(fetchFn).not.toHaveBeenCalled()
   })
 
-  it("allows http specifically for export.arxiv.org", async () => {
+  it("rejects plaintext http even for export.arxiv.org (HTTPS-only) and allows https", async () => {
     const fetchFn = vi.fn(async () => textStreamResponse(["ok"]))
-    const res = await handleFetchRelay("http://export.arxiv.org/api/query", "ip7", {
+    const httpRes = await handleFetchRelay("http://export.arxiv.org/api/query", "ip7", {
       fetchFn,
       ipBuckets: freshBucket(),
     })
-    expect(res.status).toBe(200)
+    expect(httpRes.status).toBe(403)
+    expect(fetchFn).not.toHaveBeenCalled()
+
+    const httpsRes = await handleFetchRelay("https://export.arxiv.org/api/query", "ip7b", {
+      fetchFn,
+      ipBuckets: freshBucket(),
+    })
+    expect(httpsRes.status).toBe(200)
     expect(fetchFn).toHaveBeenCalledTimes(1)
   })
 
@@ -434,7 +441,7 @@ describe("handleFetchRelay - SSRF regression vectors", () => {
     expect(fetchFn).toHaveBeenCalledTimes(1)
   })
 
-  it("rejects an https-to-http downgrade redirect Location with 403 (http only allowed for export.arxiv.org)", async () => {
+  it("rejects an https-to-http downgrade redirect Location with 403 (including export.arxiv.org)", async () => {
     const fetchFn = vi.fn(async () => redirectResponse("http://arxiv.org/x"))
     const res = await handleFetchRelay("https://arxiv.org/start", "ssrf7", {
       fetchFn,
@@ -442,6 +449,14 @@ describe("handleFetchRelay - SSRF regression vectors", () => {
     })
     expect(res.status).toBe(403)
     expect(fetchFn).toHaveBeenCalledTimes(1)
+
+    const exportFetchFn = vi.fn(async () => redirectResponse("http://export.arxiv.org/api/query"))
+    const exportRes = await handleFetchRelay("https://arxiv.org/start", "ssrf7b", {
+      fetchFn: exportFetchFn,
+      ipBuckets: freshBucket(),
+    })
+    expect(exportRes.status).toBe(403)
+    expect(exportFetchFn).toHaveBeenCalledTimes(1)
   })
 
   it("SAFE: allows an uppercase host (ARXIV.ORG) - WHATWG lowercases it", async () => {
@@ -538,12 +553,95 @@ describe("handleFetchRelay - SSRF regression vectors", () => {
     expect(res.status).toBe(200)
     expect(fetchFn).toHaveBeenCalledTimes(1)
   })
-})
-
-it("aborts a stalled upstream request at the configured timeout", async () => {
-  const fetchFn: typeof fetch = async (_url, init) => new Promise((_resolve, reject) => {
-    init?.signal?.addEventListener("abort", () => reject(new Error("timed out")), { once: true })
+  it("aborts a stalled upstream request at the configured timeout", async () => {
+    const fetchFn: typeof fetch = async (_url, init) => new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new Error("timed out")), { once: true })
+    })
+    const result = await handleFetchRelay("https://arxiv.org/abs/fixture", "timeout-fixture", { fetchFn, timeoutMs: 5 })
+    expect(result.status).toBe(502)
   })
-  const result = await handleFetchRelay("https://arxiv.org/abs/fixture", "timeout-fixture", { fetchFn, timeoutMs: 5 })
-  expect(result.status).toBe(502)
+
+  it("sets Content-Security-Policy: sandbox and X-Frame-Options: DENY on html/xml documents while preserving body", async () => {
+    for (const contentType of ["text/html; charset=utf-8", "application/xml", "text/xml"]) {
+      const html = "<html><script>alert(1)</script><p>Paper body</p></html>"
+      const fetchFn = vi.fn(async () => textStreamResponse([html], { headers: { "content-type": contentType } }))
+      const res = await handleFetchRelay("https://arxiv.org/html/2409.00001", "ip-sandbox-" + contentType, {
+        fetchFn,
+        ipBuckets: freshBucket(),
+      })
+      expect(res.status).toBe(200)
+      expect(res.headers.get("content-security-policy")).toBe("sandbox")
+      expect(res.headers.get("x-frame-options")).toBe("DENY")
+      expect(await readAll(res.body)).toBe(html)
+    }
+
+    // Non-document relayed assets (images, PDFs) do not receive the document sandbox header.
+    const imgFetchFn = vi.fn(async () => textStreamResponse(["png"], { headers: { "content-type": "image/png" } }))
+    const imgRes = await handleFetchRelay("https://arxiv.org/fig1.png", "ip-sandbox-img", {
+      fetchFn: imgFetchFn,
+      ipBuckets: freshBucket(),
+    })
+    expect(imgRes.status).toBe(200)
+    expect(imgRes.headers.get("content-security-policy")).toBeNull()
+    expect(imgRes.headers.get("x-frame-options")).toBeNull()
+  })
+
+  it("cancels upstream response.body on 3xx redirects and 415 rejections", async () => {
+    const redirectCancels: number[] = []
+    let hop = 0
+    const redirectFetch = vi.fn(async () => {
+      hop += 1
+      if (hop === 1) {
+        const stream = new ReadableStream<Uint8Array>({
+          cancel() { redirectCancels.push(1) },
+        })
+        return new Response(stream, { status: 302, headers: { location: "https://arxiv.org/final" } })
+      }
+      return textStreamResponse(["ok"])
+    })
+    const okRes = await handleFetchRelay("https://arxiv.org/start", "ip-cancel-redir", {
+      fetchFn: redirectFetch,
+      ipBuckets: freshBucket(),
+    })
+    expect(okRes.status).toBe(200)
+    expect(redirectCancels).toEqual([1])
+
+    let forbiddenHopCancelled = false
+    const forbiddenRedirectFetch = vi.fn(async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        cancel() { forbiddenHopCancelled = true },
+      })
+      return new Response(stream, { status: 302, headers: { location: "https://evil.example/x" } })
+    })
+    const forbiddenRes = await handleFetchRelay("https://arxiv.org/start", "ip-cancel-redir-403", {
+      fetchFn: forbiddenRedirectFetch,
+      ipBuckets: freshBucket(),
+    })
+    expect(forbiddenRes.status).toBe(403)
+    expect(forbiddenHopCancelled).toBe(true)
+
+    let unsupportedCancelled = false
+    const unsupportedFetch = vi.fn(async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        cancel() { unsupportedCancelled = true },
+      })
+      return new Response(stream, { status: 200, headers: { "content-type": "text/javascript" } })
+    })
+    const unsupportedRes = await handleFetchRelay("https://arxiv.org/x.js", "ip-cancel-415", {
+      fetchFn: unsupportedFetch,
+      ipBuckets: freshBucket(),
+    })
+    expect(unsupportedRes.status).toBe(415)
+    expect(unsupportedCancelled).toBe(true)
+  })
+
+  it("allows a figure-rich paper burst (>20, up to 120 requests) on the default localhost bucket", async () => {
+    const fetchFn = vi.fn(async () => textStreamResponse(["img"], { headers: { "content-type": "image/png" } }))
+    const key = "burst-localhost-capacity-check"
+    for (let i = 0; i < 60; i++) {
+      const res = await handleFetchRelay(`https://arxiv.org/html/2409.00001/fig${i}.png`, key, { fetchFn })
+      expect(res.status).toBe(200)
+    }
+    expect(fetchFn).toHaveBeenCalledTimes(60)
+  })
 })

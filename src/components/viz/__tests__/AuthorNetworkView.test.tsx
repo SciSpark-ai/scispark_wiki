@@ -81,4 +81,24 @@ describe("AuthorNetworkView selection", () => {
     expect(host.querySelector("[data-viz-canvas]")).toBeTruthy()
     unmount(root, host)
   })
+
+  it("deselects on background SVG click and uses dark-mode semantic tokens + contrasting selection ring", () => {
+    const onSelect = vi.fn()
+    const { host, root } = mount(
+      <AuthorNetworkView network={NETWORK} selectedId="wiki/authors/author-one" onSelect={onSelect} />,
+    )
+    const svg = host.querySelector("svg")!
+    expect(svg.innerHTML).not.toContain("#2b180a")
+    expect(svg.innerHTML).not.toContain("#e8d3c0")
+    expect(svg.innerHTML).not.toContain("rgba(43")
+    const selectedCircle = host.querySelector('[data-selected="true"]')!
+    expect(selectedCircle.getAttribute("fill")).toBe("var(--accent)")
+    expect(selectedCircle.getAttribute("stroke")).toBe("var(--text-primary)")
+
+    act(() => {
+      svg.dispatchEvent(new MouseEvent("click", { bubbles: true }))
+    })
+    expect(onSelect).toHaveBeenCalledWith(null)
+    unmount(root, host)
+  })
 })

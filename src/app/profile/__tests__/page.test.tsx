@@ -118,4 +118,25 @@ describe("ProfilePage", () => {
     act(() => root.unmount())
     host.remove()
   })
+
+  it("uses dark-mode-safe semantic tokens (no bg-white/ring-white/red-*) and reserves companion clearance", async () => {
+    updateProfileMock.mockRejectedValueOnce(new Error("save failed"))
+    const { host, root } = mount()
+    await act(async () => root.render(<ProfilePage />))
+
+    const edit = Array.from(host.querySelectorAll("button")).find((button) => button.textContent?.includes("Edit profile"))!
+    act(() => edit.click())
+    changeField(host.querySelector("#profile-name") as HTMLInputElement, "Ada Byron")
+    const save = Array.from(host.querySelectorAll("button")).find((button) => button.textContent?.includes("Save changes"))!
+    await act(async () => save.click())
+
+    const html = host.innerHTML
+    expect(html).not.toMatch(/\b(bg-white|ring-white|bg-red-\d+|text-red-\d+|border-red-\d+)\b/)
+    expect(html).toContain("pb-28")
+    expect(html).toContain("mr-16")
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("save failed")
+
+    act(() => root.unmount())
+    host.remove()
+  })
 })

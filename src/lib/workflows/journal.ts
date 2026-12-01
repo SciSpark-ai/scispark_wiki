@@ -58,10 +58,13 @@ async function persist(ctx: WorkflowContext, run: ToolRun, journal: WorkflowJour
 function assertLease(journal: WorkflowJournal, lease: WorkflowLease): void {
   if (!journal.lease || journal.lease.id !== lease.id || journal.lease.processId !== lease.processId || journal.lease.pid !== lease.pid) throw new Error("Workflow lease no longer owned")
 }
-export function leaseOwnerAlive(lease: WorkflowLease | null): boolean {
-  // Expiry is diagnostic only. A suspended/event-loop-blocked owner may still
-  // finish external work. Reused PIDs conservatively fail closed as well.
-  return lease !== null && processIsAlive(lease.pid)
+export function leaseOwnerAlive(lease: WorkflowLease | null, now = Date.now()): boolean {
+  if (lease === null) return false
+  // Expired leases must not deadlock recovery forever (e.g. after a crash followed by OS PID reuse).
+  if (!Number.isFinite(lease.expiresAt) || lease.expiresAt <= now) return false
+  // Same OS PID with a different processId proves a prior process exited and this process reused its PID.
+  if (lease.pid === process.pid && lease.processId !== processId) return false
+  return processIsAlive(lease.pid)
 }
 export async function readWorkflowJournal(ctx: WorkflowContext, id: string): Promise<WorkflowJournal> {
   return withVaultExclusive(ctx.storage, `workflow-${UuidSchema.parse(id)}`, async () => {
@@ -125,20 +128,25 @@ export async function actionOnRun(ctx: WorkflowContext, id: string, operationId:
     if (previous) {
       if (previous.type !== type) throw new Error("Workflow action operation conflict")
       if (type === "cancel" && journal.cancelRequested && !leaseOwnerAlive(journal.lease)) {
-        delete journal.cancelRequested; journal.status = "cancelled"
+        delete journal.cancelRequested; journal.lease = null; journal.status = "cancelled"
       }
       return persist(ctx, run, journal)
     }
     if (type === "cancel") {
       if (["completed", "failed"].includes(journal.status)) throw new Error("Workflow run is terminal")
       if (journal.status !== "cancelled" && leaseOwnerAlive(journal.lease)) journal.cancelRequested ??= operationId
-      else { delete journal.cancelRequested; journal.status = "cancelled" }
+      else {
+        delete journal.cancelRequested
+        if (!leaseOwnerAlive(journal.lease)) journal.lease = null
+        journal.status = "cancelled"
+      }
     } else {
       if (journal.cancelRequested) throw new Error("Workflow cancellation is pending")
       if (journal.status === "needs_attention") throw new Error("Reconcile the uncertain outcome before resuming")
       if (journal.status === "waiting_for_choice") throw new Error("Resolve the required choice before resuming")
       if (!["paused_limit", "interrupted", "waiting_for_setup"].includes(journal.status)) throw new Error("Workflow cannot resume in its current state")
       if (leaseOwnerAlive(journal.lease)) throw new Error("Workflow owner is still stopping")
+      journal.lease = null
       journal.status = "queued"
     }
     journal.actions.push({ operationId, type })

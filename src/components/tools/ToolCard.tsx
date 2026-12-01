@@ -3,9 +3,9 @@ import Link from "next/link"
 import { Button } from "@/components/ui/Button"
 import type { LibraryTool } from "@/lib/extensions/ui-contract"
 import { toolHref } from "@/lib/extensions/client"
-export function ToolCard({ tool, busy, onAdd, onPin, onManage }: { tool: LibraryTool; busy: boolean; onAdd: () => void; onPin: () => void; onManage: () => void }) {
+export function ToolCard({ tool, busy, onAdd, onPin, onManage }: { tool: LibraryTool; busy: boolean; onAdd?: () => void; onPin?: () => void; onManage?: () => void }) {
   return <article className="min-w-0 rounded-card border border-border-warm bg-light-surface p-5">
-    <h2 className="break-words font-heading text-xl text-espresso">{tool.name}</h2>
+    <h3 className="break-words font-heading text-xl text-espresso">{tool.name}</h3>
     <p className="mt-1 text-sm leading-relaxed text-muted-text">{tool.description}</p>
     {tool.installed && <p className="mt-3 text-xs text-espresso">{tool.enabled ? "Enabled" : "Disabled"} · {tool.readiness.status === "ready" ? "Ready" : tool.readiness.status === "unsupported" ? "Unavailable on this computer" : "Setup needed"}</p>}
     {tool.installed && tool.readiness.reasons.map(reason => <p key={reason} className="mt-2 text-sm text-muted-text">{reason}</p>)}

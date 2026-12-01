@@ -136,7 +136,27 @@ describe("saveSession / loadSession round-trip", () => {
     await expect(loadSession(storage, session.id)).resolves.toEqual(session)
   })
 
-  it("rejects partial project snapshots and malformed truncation metadata", async () => {
+  it("round-trips optional systemNotice and noticeKind fields", async () => {
+    const storage = new MemoryVaultStorage()
+    const session = makeSession({
+      id: "notice-roundtrip",
+      messages: [
+        { role: "user", content: "What do I know?" },
+        {
+          role: "assistant",
+          content: "Your knowledge base is empty.",
+          citedPageIds: [],
+          readSourcesOnly: false,
+          systemNotice: true,
+          noticeKind: "empty-kb",
+        },
+      ],
+    })
+    await saveSession(storage, session)
+    await expect(loadSession(storage, session.id)).resolves.toEqual(session)
+  })
+
+  it("rejects partial project snapshots and malformed truncation or notice metadata", async () => {
     const storage = new MemoryVaultStorage()
     const malformed = [
       { ...makeSession({ id: "project-without-title" }), projectId: "auditory" },
@@ -144,6 +164,14 @@ describe("saveSession / loadSession round-trip", () => {
       {
         ...makeSession({ id: "bad-truncation" }),
         messages: [{ role: "assistant", content: "x", truncatedPageIds: [7] }],
+      },
+      {
+        ...makeSession({ id: "bad-system-notice" }),
+        messages: [{ role: "assistant", content: "x", systemNotice: "yes" }],
+      },
+      {
+        ...makeSession({ id: "bad-notice-kind" }),
+        messages: [{ role: "assistant", content: "x", noticeKind: "unknown" }],
       },
     ]
     for (const value of malformed) {

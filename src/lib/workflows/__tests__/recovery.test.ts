@@ -16,7 +16,7 @@ import { workflowFixture } from "./fixtures"
 import { readRun, writeRun, listRunEvents } from "../store"
 import { registerWorkflowAdapter } from "../adapters"
 import { startRun, observeRun, cancelRun, resumeRun, recoverWorkflowRuns, waitForWorkflowIdle, startWorkflowCoordinator } from "../coordinator"
-import { claimRunLease, releaseRunLease, journalStep, readWorkflowJournal, transitionRun } from "../journal"
+import { claimRunLease, leaseOwnerAlive, LEASE_MILLISECONDS, releaseRunLease, journalStep, readWorkflowJournal, transitionRun } from "../journal"
 import { reserveAttempt, claimAttemptDispatch, getRunUsage, extendAllowance } from "../usage"
 import { withWorkflowAttempt } from "../attempt-scope"
 import { publishArtifact } from "../artifacts"
@@ -132,13 +132,13 @@ describe("durable workflow recovery", () => {
     expect((await getRunUsage(f.ctx, f.run.id)).modelCalls).toBe(1)
   })
 
-  it("does not steal an expired lease from a live owner and recovers after that process dies", async () => {
+  it("does not steal an active lease from a live owner and recovers immediately after that process dies", async () => {
     const f = await fixture(); await writeRun(f.ctx, { ...f.run, status: "running" })
     const proc = await child()
     const lease = (await claimRunLease(f.ctx, f.run.id))!
     const journal = await readWorkflowJournal(f.ctx, f.run.id)
     await f.ctx.storage.write(`.scispark/tool-runs/${f.run.id}/journal.json`, JSON.stringify({ ...journal, lease: { ...lease, pid: proc.pid } }))
-    vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(Date.now() + 120_000)
+    vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(Date.now() + LEASE_MILLISECONDS - 5_000)
     expect(await claimRunLease(f.reopen(), f.run.id)).toBeNull()
     await kill(proc)
     const replacement = await claimRunLease(f.reopen(), f.run.id)
@@ -146,6 +146,59 @@ describe("durable workflow recovery", () => {
     await releaseRunLease(f.ctx, f.run.id, lease)
     expect((await readWorkflowJournal(f.ctx, f.run.id)).lease?.id).toBe(replacement?.id)
     await releaseRunLease(f.ctx, f.run.id, replacement!)
+  })
+
+  it("reclaims expired leases and recycled-PID leases instead of deadlocking forever", async () => {
+    const f = await fixture(); await writeRun(f.ctx, { ...f.run, status: "running" })
+    const proc = await child()
+    const ownLease = (await claimRunLease(f.ctx, f.run.id))!
+    const now = ownLease.expiresAt - LEASE_MILLISECONDS
+
+    // Direct leaseOwnerAlive edge cases: null, expiry boundary, non-finite, dead PID, same-PID different processId.
+    expect(leaseOwnerAlive(null, now)).toBe(false)
+    expect(leaseOwnerAlive(ownLease, now)).toBe(true)
+    expect(leaseOwnerAlive(ownLease, ownLease.expiresAt)).toBe(false)
+    expect(leaseOwnerAlive(ownLease, ownLease.expiresAt + 1)).toBe(false)
+    expect(leaseOwnerAlive({ ...ownLease, expiresAt: Number.NaN }, now)).toBe(false)
+    expect(leaseOwnerAlive({ ...ownLease, pid: 999_999_999 }, now)).toBe(false)
+    expect(leaseOwnerAlive({ ...ownLease, processId: randomUUID() }, now)).toBe(false)
+    expect(leaseOwnerAlive({ ...ownLease, pid: proc.pid!, processId: randomUUID() }, now)).toBe(true)
+    expect(leaseOwnerAlive({ ...ownLease, pid: proc.pid!, processId: randomUUID() }, ownLease.expiresAt)).toBe(false)
+
+    // Recycled PID in the current process (different processId, unexpired) is reclaimed immediately.
+    const journal = await readWorkflowJournal(f.ctx, f.run.id)
+    await f.ctx.storage.write(`.scispark/tool-runs/${f.run.id}/journal.json`, JSON.stringify({
+      ...journal,
+      lease: { ...ownLease, pid: process.pid, processId: randomUUID(), expiresAt: Date.now() + LEASE_MILLISECONDS },
+    }))
+    const reclaimedSamePid = await claimRunLease(f.reopen(), f.run.id)
+    expect(reclaimedSamePid).not.toBeNull()
+    expect(reclaimedSamePid!.id).not.toBe(ownLease.id)
+
+    // Recycled PID held by another live OS process that stops renewing expires cleanly and unblocks recovery.
+    const afterSamePid = await readWorkflowJournal(f.ctx, f.run.id)
+    await f.ctx.storage.write(`.scispark/tool-runs/${f.run.id}/journal.json`, JSON.stringify({
+      ...afterSamePid,
+      lease: { ...reclaimedSamePid!, pid: proc.pid!, processId: randomUUID() },
+    }))
+    vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(Date.now() + LEASE_MILLISECONDS + 1_000)
+    const reclaimedExpired = await claimRunLease(f.reopen(), f.run.id)
+    expect(reclaimedExpired).not.toBeNull()
+    expect(reclaimedExpired!.id).not.toBe(reclaimedSamePid!.id)
+    await releaseRunLease(f.ctx, f.run.id, reclaimedExpired!)
+
+    // Coordinator recovery is also unblocked when an expired remote lease sits on another run.
+    const stalled = await readWorkflowJournal(f.ctx, f.run.id)
+    await f.ctx.storage.write(`.scispark/tool-runs/${f.run.id}/journal.json`, JSON.stringify({
+      ...stalled,
+      status: "completed",
+      lease: { ...reclaimedExpired!, pid: proc.pid!, processId: randomUUID(), expiresAt: Date.now() - 1_000 },
+    }))
+    const execute = vi.fn()
+    registerWorkflowAdapter(f.tool.entrypoint, { execute })
+    const nextRun = await startRun(f.reopen(), { ...f.request, operationId: randomUUID() })
+    await until(async () => (await observeRun(f.reopen(), nextRun.id)).status === "completed")
+    expect(execute).toHaveBeenCalledTimes(1)
   })
 
   it("serializes two disk owners while cancellation aborts active work and is idempotent", async () => {
@@ -347,7 +400,6 @@ describe("durable workflow recovery", () => {
       expect(output).toContain("dispatchedRun")
     }, { timeout: 10_000 })
     const id = JSON.parse(output.trim()).dispatchedRun as string
-    vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(Date.now() + 120_000)
     await recoverWorkflowRuns([f.reopen()])
     expect((await observeRun(f.ctx, id)).status).toBe("running")
     await kill(proc)

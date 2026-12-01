@@ -1,7 +1,8 @@
 import { describe, it, expect, vi } from "vitest"
-import { askChat } from "../orchestrator"
+import { askChat, MAX_CONTEXT_CHARS_TOTAL } from "../orchestrator"
 import { listSessions, loadSession, saveSession } from "../session"
 import { MemoryVaultStorage } from "../../vault/memory-storage"
+import { serializeDocument } from "../../vault/frontmatter"
 import { MockProvider } from "../../llm/mock-provider"
 import { DEFAULT_SETTINGS } from "../../llm/settings"
 import type { LLMResult } from "../../llm/types"
@@ -76,5 +77,179 @@ describe("automatic search conversation History", () => {
     await saveSession(vault, { id: "scoped", title: "Scoped", createdAt: stamp, updatedAt: stamp, messages: [], projectId: "deleted", projectTitle: "Deleted" })
     await expect(askChat(vault, { ...d, input: { ...input, sessionId: "scoped", sources: [...input.sources] } })).rejects.toThrow("unavailable")
     expect(d.searchFn).not.toHaveBeenCalled()
+  })
+
+  it("fuses Find papers search results WITH the Knowledge Base on follow-up and cites both sets cleanly", async () => {
+    const vault = new MemoryVaultStorage()
+    await vault.write(
+      "wiki/concepts/listening-effort.md",
+      serializeDocument(
+        { type: "concept", title: "Listening Effort", created: "2026-09-01", updated: "2026-09-01", tags: ["auditory"], related: [], sources: [] },
+        "KB-CONCLUSION-MARKER: Quiet conditions consistently reduce listening effort compared to babble noise.",
+      ),
+    )
+    const d = deps()
+    await askChat(vault, { ...d, input: { ...input, sources: [...input.sources] } })
+
+    const fast = new MockProvider([structured({ pageIds: ["listening-effort"] })])
+    const strong = new MockProvider([
+      structured({
+        answer: "Both sources agree: the newly found study shows better quiet performance (search-paper-1), consistent with your saved note on listening effort (wiki/concepts/listening-effort).",
+        citedPageIds: ["search-paper-1", "wiki/concepts/listening-effort", "invented-id"],
+      }),
+    ])
+    const stages: string[] = []
+    const answer = await askChat(vault, {
+      ...d,
+      providerOverride: { fast, strong },
+      onProgress: (stage) => stages.push(stage),
+      input: { sessionId: input.sessionId, question: "Do these newly found papers agree with my saved knowledge base conclusions?", readSourcesOnly: false },
+    })
+
+    expect(stages).toEqual(["selecting", "answering"])
+    expect(answer.message.blocks).toEqual([{ type: "paper-citations", papers: [paper] }])
+    expect(answer.message.citedPageIds).toEqual(["wiki/concepts/listening-effort"])
+    expect(answer.message.error).toBeUndefined()
+    const userPrompt = strong.calls[0].req.messages.find((m) => m.role === "user")?.content ?? ""
+    expect(userPrompt).toContain("<<<SEARCH-RESULTS>>>")
+    expect(userPrompt).toContain(paper.abstract!)
+    expect(userPrompt).toContain("<<<KNOWLEDGE-BASE>>>")
+    expect(userPrompt).toContain("KB-CONCLUSION-MARKER")
+    expect(d.searchFn).toHaveBeenCalledTimes(1)
+  })
+
+  it("scopes KB fusion to the session project and keeps readSourcesOnly strictly on saved papers", async () => {
+    const vault = new MemoryVaultStorage()
+    await vault.write(
+      "wiki/projects/hearing-proj.md",
+      serializeDocument(
+        { type: "project", title: "Hearing Project", description: "Scoped", instructions: "Be precise.", created: "2026-09-01", updated: "2026-09-01", tags: [], related: [], sources: [] },
+        "Overview.",
+      ),
+    )
+    await vault.write(
+      "wiki/notes/in-project.md",
+      serializeDocument(
+        { type: "note", title: "Project Note", projects: ["hearing-proj"], created: "2026-09-01", updated: "2026-09-01", tags: [], related: [], sources: [] },
+        "PROJECT-KB-MARKER",
+      ),
+    )
+    await vault.write(
+      "wiki/notes/outside-project.md",
+      serializeDocument(
+        { type: "note", title: "Outside Note", projects: [], created: "2026-09-01", updated: "2026-09-01", tags: [], related: [], sources: [] },
+        "OUTSIDE-KB-MARKER",
+      ),
+    )
+    await vault.write(
+      "wiki/papers/saved-project-paper.md",
+      serializeDocument(
+        { type: "paper", title: "Saved Project Paper", projects: ["hearing-proj"], tldr: "SAVED-PAPER-TLDR", created: "2026-09-01", updated: "2026-09-01", tags: [], related: [], sources: [] },
+        "## Abstract\n\nSAVED-PAPER-ABSTRACT",
+      ),
+    )
+    const d = deps()
+    await askChat(vault, { ...d, input: { ...input, sessionId: "chat_proj", projectId: "hearing-proj", sources: [...input.sources] } })
+
+    const fast = new MockProvider([structured({ pageIds: ["in-project", "outside-project"] })])
+    const strong = new MockProvider([structured({ answer: "Scoped fusion.", citedPageIds: ["search-paper-1", "wiki/notes/in-project", "wiki/notes/outside-project"] })])
+    const fused = await askChat(vault, {
+      ...d,
+      providerOverride: { fast, strong },
+      input: { sessionId: "chat_proj", question: "Compare with project notes", readSourcesOnly: false },
+    })
+    const fusedPrompt = strong.calls[0].req.messages.map((m) => m.content).join("\n")
+    expect(fusedPrompt).toContain("PROJECT-KB-MARKER")
+    expect(fusedPrompt).not.toContain("OUTSIDE-KB-MARKER")
+    expect(fused.message.citedPageIds).toEqual(["wiki/notes/in-project"])
+
+    // readSourcesOnly: true must ignore search results and read only saved project papers.
+    const fastStrict = new MockProvider([structured({ pageIds: ["saved-project-paper"] })])
+    const strongStrict = new MockProvider([structured({ answer: "Only saved paper.", citedPageIds: ["wiki/papers/saved-project-paper", "search-paper-1"] })])
+    const strict = await askChat(vault, {
+      ...d,
+      providerOverride: { fast: fastStrict, strong: strongStrict },
+      input: { sessionId: "chat_proj", question: "Only saved papers", readSourcesOnly: true },
+    })
+    const strictPrompt = strongStrict.calls[0].req.messages.map((m) => m.content).join("\n")
+    expect(strictPrompt).toContain("SAVED-PAPER-ABSTRACT")
+    expect(strictPrompt).not.toContain(paper.abstract!)
+    expect(strict.message.blocks).toBeUndefined()
+    expect(strict.message.citedPageIds).toEqual(["wiki/papers/saved-project-paper"])
+  })
+
+  it("degrades gracefully when KB reading or selection fails during dual-source follow-up", async () => {
+    class FailingKbStorage extends MemoryVaultStorage {
+      failWiki = false
+      async list(prefix = ""): Promise<string[]> {
+        if (this.failWiki && prefix === "wiki/") throw new Error("kb disk unreadable")
+        return super.list(prefix)
+      }
+    }
+    const vault = new FailingKbStorage()
+    await vault.write(
+      "wiki/concepts/listening.md",
+      serializeDocument(
+        { type: "concept", title: "Listening", created: "2026-09-01", updated: "2026-09-01", tags: ["auditory"], related: [], sources: [] },
+        "FALLBACK-KB-MARKER: auditory quiet advantage.",
+      ),
+    )
+    const d = deps()
+    await askChat(vault, { ...d, input: { ...input, sources: [...input.sources] } })
+
+    // 1) Selection fails -> falls back to term overlap and still fuses KB + search results.
+    const strongFallback = new MockProvider([
+      structured({ answer: "Used fallback KB + search.", citedPageIds: ["search-paper-1", "wiki/concepts/listening"] }),
+    ])
+    const fallbackResult = await askChat(vault, {
+      ...d,
+      providerOverride: { fast: new MockProvider([new Error("selector down")]), strong: strongFallback },
+      input: { sessionId: input.sessionId, question: "Compare auditory quiet listening", readSourcesOnly: false },
+    })
+    expect(fallbackResult.message.selectionFallback).toBe(true)
+    expect(fallbackResult.message.error).toBeUndefined()
+    expect(fallbackResult.message.blocks).toEqual([{ type: "paper-citations", papers: [paper] }])
+    expect(fallbackResult.message.citedPageIds).toEqual(["wiki/concepts/listening"])
+
+    // 2) Entire KB load fails -> still answers from search results and notes the KB degradation.
+    vault.failWiki = true
+    const strongDegraded = new MockProvider([
+      structured({ answer: "Search abstract only answer.", citedPageIds: ["search-paper-1"] }),
+    ])
+    const degradedResult = await askChat(vault, {
+      ...d,
+      providerOverride: { strong: strongDegraded },
+      input: { sessionId: input.sessionId, question: "What did the search paper say?", readSourcesOnly: false },
+    })
+    expect(degradedResult.message.content).toBe("Search abstract only answer.")
+    expect(degradedResult.message.blocks).toEqual([{ type: "paper-citations", papers: [paper] }])
+    expect(degradedResult.message.error).toContain("kb disk unreadable")
+  })
+
+  it("shares MAX_CONTEXT_CHARS_TOTAL across search results and large KB pages", async () => {
+    const vault = new MemoryVaultStorage()
+    for (let i = 0; i < 5; i += 1) {
+      await vault.write(
+        `wiki/notes/huge-${i}.md`,
+        serializeDocument(
+          { type: "note", title: `Huge ${i}`, created: "2026-09-01", updated: "2026-09-01", tags: [], related: [], sources: [] },
+          `${i}`.repeat(20_000),
+        ),
+      )
+    }
+    const d = deps()
+    await askChat(vault, { ...d, input: { ...input, sources: [...input.sources] } })
+    const fast = new MockProvider([structured({ pageIds: ["huge-0", "huge-1", "huge-2", "huge-3", "huge-4"] })])
+    const strong = new MockProvider([structured({ answer: "Budgeted fusion.", citedPageIds: ["search-paper-1", "wiki/notes/huge-0"] })])
+    const res = await askChat(vault, {
+      ...d,
+      providerOverride: { fast, strong },
+      input: { sessionId: input.sessionId, question: "Compare huge notes with search paper", readSourcesOnly: false },
+    })
+    const userPrompt = strong.calls[0].req.messages.find((m) => m.role === "user")?.content ?? ""
+    const searchBody = userPrompt.match(/<<<SEARCH-RESULTS>>>\n([\s\S]*?)\n<<<END-SEARCH-RESULTS>>>/)?.[1] ?? ""
+    const kbBody = userPrompt.match(/<<<KNOWLEDGE-BASE>>>\n([\s\S]*?)\n<<<END-KNOWLEDGE-BASE>>>/)?.[1] ?? ""
+    expect(searchBody.length + kbBody.length).toBeLessThanOrEqual(MAX_CONTEXT_CHARS_TOTAL)
+    expect(res.message.truncatedPageIds?.length).toBeGreaterThan(0)
   })
 })

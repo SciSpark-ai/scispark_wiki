@@ -1,10 +1,11 @@
 "use client"
 
 import { useCallback, useEffect, useRef, useState } from "react"
-import Link from "next/link"
 import { getOpenVault } from "@/lib/vault/get-vault"
 import { readUserModel } from "@/lib/usermodel/pages"
-import { effectiveTrackedFields } from "@/lib/trending/fields"
+import { effectiveTrackedFields, TRENDING_SETTINGS_CHANGED_EVENT } from "@/lib/trending/fields"
+import { shouldRederiveAnchors } from "@/lib/trending/anchors"
+import type { TrendingSettings } from "@/lib/trending/settings"
 import { loadTrendingSettingsRemote } from "@/lib/trending/settings-client"
 import {
   loadBoard,
@@ -20,6 +21,7 @@ import { Button } from "@/components/ui/Button"
 import { LoadingState } from "@/components/ui/LoadingState"
 import { OverviewStrip } from "@/components/trending/OverviewStrip"
 import { TrendingWorkspace } from "@/components/trending/TrendingWorkspace"
+import { StickyPageTop } from "@/components/ui/StickyPageTop"
 
 type State =
   | { status: "loading" }
@@ -46,40 +48,96 @@ export default function TrendingPage() {
   // Fires with each anchor DISCIPLINE's label (not the user's narrow
   // interest fields — SP4 scopes retrieval to broad anchor disciplines).
   const [refreshingDiscipline, setRefreshingDiscipline] = useState<string | null>(null)
+  const [anchorsOverridden, setAnchorsOverridden] = useState<boolean | null>(null)
   const started = useRef(false)
   const startedHere = useRef(false)
+  const refreshingRef = useRef(false)
+  const refreshGenRef = useRef(0)
+  const queuedSettingsRef = useRef<TrendingSettings | null | undefined>(undefined)
+  const mountedRef = useRef(true)
   const openSettingsModal = useUIStore((s) => s.openSettingsModal)
 
-  const refresh = useCallback(async () => {
-    startedHere.current = true
-    setRefreshing(true)
-    setRefreshError(null)
-    try {
-      const vault = await getOpenVault()
-      const [tSettings, userModel] = await Promise.all([
-        loadTrendingSettingsRemote(),
-        readUserModel(vault),
-      ])
-      const fields = effectiveTrackedFields(tSettings.fields, userModel.interests)
-      if (fields.length === 0 && tSettings.anchors.length === 0) {
-        setState({ status: "empty" })
-        return
-      }
-      const dashboard = await refreshTrendingDashboard(fields, (discipline) => setRefreshingDiscipline(discipline))
-      setState({ status: "ready", dashboard })
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err)
-      // If a dashboard is already on screen, keep it visible and surface the
-      // failure inline near the Refresh button instead of clobbering the
-      // ready state. Only fall back to the full-page error state when there
-      // was nothing to show in the first place (first load, no cache).
-      setState((prev) => (prev.status === "ready" ? prev : { status: "error", message }))
-      setRefreshError(message)
-    } finally {
-      setRefreshing(false)
-      setRefreshingDiscipline(null)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      queuedSettingsRef.current = undefined
     }
   }, [])
+
+  const runRefresh = useCallback(async (settingsOverride?: TrendingSettings) => {
+    if (refreshingRef.current) {
+      // A refresh is already in flight: invalidate its stale completion and
+      // queue the latest settings to run immediately once it settles.
+      refreshGenRef.current += 1
+      queuedSettingsRef.current = settingsOverride ?? null
+      return
+    }
+    startedHere.current = true
+    refreshingRef.current = true
+    setRefreshing(true)
+    let nextOverride: TrendingSettings | undefined = settingsOverride
+    try {
+      while (mountedRef.current) {
+        const gen = ++refreshGenRef.current
+        setRefreshError(null)
+        try {
+          const vault = await getOpenVault()
+          const [tSettings, userModel] = await Promise.all([
+            nextOverride ? Promise.resolve(nextOverride) : loadTrendingSettingsRemote(),
+            readUserModel(vault),
+          ])
+          if (mountedRef.current && refreshGenRef.current === gen) {
+            setAnchorsOverridden(tSettings.anchorsOverridden)
+            const fields = effectiveTrackedFields(tSettings.fields, userModel.interests)
+            if (fields.length === 0 && tSettings.anchors.length === 0) {
+              setState({ status: "empty" })
+            } else {
+              const dashboard = await refreshTrendingDashboard(fields, (discipline) => {
+                if (mountedRef.current && refreshGenRef.current === gen) {
+                  setRefreshingDiscipline(discipline)
+                }
+              })
+              if (mountedRef.current && refreshGenRef.current === gen) {
+                const isTotalOutage =
+                  dashboard.topics.length === 0 && dashboard.breakouts.length === 0 && Boolean(dashboard.dataError)
+                if (isTotalOutage) {
+                  setState((prev) => (prev.status === "ready" ? prev : { status: "ready", dashboard }))
+                  setRefreshError(dashboard.dataError ?? null)
+                } else {
+                  setState({ status: "ready", dashboard })
+                }
+              }
+            }
+          }
+        } catch (err) {
+          if (mountedRef.current && refreshGenRef.current === gen) {
+            const message = err instanceof Error ? err.message : String(err)
+            // If a dashboard is already on screen, keep it visible and surface the
+            // failure inline near the Refresh button instead of clobbering the
+            // ready state. Only fall back to the full-page error state when there
+            // was nothing to show in the first place (first load, no cache).
+            setState((prev) => (prev.status === "ready" ? prev : { status: "error", message }))
+            setRefreshError(message)
+          }
+        }
+        if (mountedRef.current && queuedSettingsRef.current !== undefined) {
+          nextOverride = queuedSettingsRef.current ?? undefined
+          queuedSettingsRef.current = undefined
+          continue
+        }
+        break
+      }
+    } finally {
+      refreshingRef.current = false
+      if (mountedRef.current) {
+        setRefreshing(false)
+        setRefreshingDiscipline(null)
+      }
+    }
+  }, [])
+
+  const refresh = useCallback(() => runRefresh(), [runRefresh])
 
   useEffect(() => {
     if (started.current) return
@@ -95,13 +153,16 @@ export default function TrendingPage() {
         ])
         const fields = effectiveTrackedFields(tSettings.fields, userModel.interests)
         if (controller.signal.aborted) return
+        setAnchorsOverridden(tSettings.anchorsOverridden)
         if (fields.length === 0 && tSettings.anchors.length === 0) {
           setState({ status: "empty" })
           return
         }
         // An EMPTY stored anchor list means "not derived yet" — there is
         // nothing to compare against, so scope-staleness doesn't apply.
-        const scopeStale = tSettings.anchors.length > 0 && !anchorsMatchBoard(cached, tSettings.anchors)
+        const needsRederivation = tSettings.anchors.length > 0 && shouldRederiveAnchors(tSettings, fields.map((f) => f.label))
+        const scopeStale =
+          needsRederivation || (cached !== null && tSettings.anchors.length > 0 && !anchorsMatchBoard(cached, tSettings.anchors))
         if (cached && !scopeStale) setState({ status: "ready", dashboard: cached })
         let restored = false
         await observeSkillJob("trending", job => {
@@ -114,13 +175,14 @@ export default function TrendingPage() {
             if (job.status === "completed") {
               const dashboard = job.result as TrendingBoard
               restored = !isStale(dashboard, tSettings.cadence, new Date())
+                && !needsRederivation
                 && (!tSettings.anchors.length || anchorsMatchBoard(dashboard, tSettings.anchors))
               if (restored) setState({ status: "ready", dashboard })
-            } else if (!cached || job.updatedAt >= cached.generatedAt) {
+            } else if (!scopeStale && (!cached || job.updatedAt >= cached.generatedAt)) {
               restored = true
               const message = job.error ?? "Refresh did not complete."
               setRefreshError(message)
-              if (!cached || scopeStale) setState({ status: "error", message })
+              if (!cached) setState({ status: "error", message })
             }
           }
         }, controller.signal)
@@ -132,7 +194,7 @@ export default function TrendingPage() {
           // `refreshing` spinner is the in-progress indicator.
           setState({ status: "ready", dashboard: cached })
           if (isStale(cached, tSettings.cadence, new Date())) {
-            await refresh()
+            await runRefresh(tSettings)
           }
         } else {
           // No cache at all (including an old-shaped one, which loadBoard
@@ -141,7 +203,7 @@ export default function TrendingPage() {
           // scope mismatch means the cached rows are for the WRONG scope —
           // showing them first would be actively misleading, so go through the
           // loading path instead of stale-while-revalidate.
-          await refresh()
+          await runRefresh(tSettings)
         }
       } catch (err) {
         if (controller.signal.aborted) return
@@ -152,11 +214,65 @@ export default function TrendingPage() {
       }
     })()
     return () => { controller.abort(); started.current = false }
-  }, [refresh])
+  }, [runRefresh])
+
+  useEffect(() => {
+    let active = true
+    const handleSettingsChanged = async (event: Event) => {
+      try {
+        const detail = (event as CustomEvent<TrendingSettings | undefined>).detail
+        const vault = await getOpenVault()
+        const [tSettings, userModel, cached] = await Promise.all([
+          detail ? Promise.resolve(detail) : loadTrendingSettingsRemote(),
+          readUserModel(vault),
+          loadBoard(vault),
+        ])
+        if (!active) return
+        setAnchorsOverridden(tSettings.anchorsOverridden)
+        setRefreshError(null)
+        const fields = effectiveTrackedFields(tSettings.fields, userModel.interests)
+        if (fields.length === 0 && tSettings.anchors.length === 0) {
+          refreshGenRef.current += 1
+          queuedSettingsRef.current = undefined
+          setRefreshing(false)
+          setRefreshingDiscipline(null)
+          setState({ status: "empty" })
+          return
+        }
+        const needsRederivation = tSettings.anchors.length > 0 && shouldRederiveAnchors(tSettings, fields.map((f) => f.label))
+        const scopeStale =
+          needsRederivation || (cached !== null && tSettings.anchors.length > 0 && !anchorsMatchBoard(cached, tSettings.anchors))
+        if (cached && !scopeStale) {
+          setState({ status: "ready", dashboard: cached })
+          if (isStale(cached, tSettings.cadence, new Date())) {
+            await runRefresh(tSettings)
+          } else {
+            refreshGenRef.current += 1
+            queuedSettingsRef.current = undefined
+            setRefreshing(false)
+            setRefreshingDiscipline(null)
+          }
+        } else {
+          setState({ status: "loading" })
+          await runRefresh(tSettings)
+        }
+      } catch (err) {
+        if (!active) return
+        const message = err instanceof Error ? err.message : String(err)
+        setRefreshError(message)
+      }
+    }
+    const listener = (event: Event) => { void handleSettingsChanged(event) }
+    window.addEventListener(TRENDING_SETTINGS_CHANGED_EVENT, listener)
+    return () => {
+      active = false
+      window.removeEventListener(TRENDING_SETTINGS_CHANGED_EVENT, listener)
+    }
+  }, [runRefresh])
 
   return (
     <div className="px-4 py-6 pb-24 sm:p-7 sm:pb-24 lg:px-9">
-      <header className="mb-6 flex flex-col justify-between gap-4 sm:mb-8 sm:flex-row sm:items-start">
+      <StickyPageTop className="mb-6 flex flex-col justify-between gap-4 sm:mb-8 sm:flex-row sm:items-start">
         <div>
           <h1 className="font-heading text-[32px] leading-tight text-espresso tracking-heading">Trending in your fields</h1>
           <p className="mt-2 text-[14px] text-secondary-dark">Research activity across the fields you follow.</p>
@@ -173,7 +289,7 @@ export default function TrendingPage() {
             {refreshing && refreshingDiscipline && <span role="status" className="text-[12px] text-secondary-dark">Gathering trends… ({refreshingDiscipline})</span>}
           </div>
         )}
-      </header>
+      </StickyPageTop>
 
       {state.status === "loading" && (
         <LoadingState
@@ -192,9 +308,9 @@ export default function TrendingPage() {
           <p className="mt-2 text-[13px] text-muted-text tracking-body">
             Add broad topics to see what’s trending in them.
           </p>
-          <Link href="/settings?section=trending" className="mt-4 inline-block text-[13px] text-on-accent bg-orange rounded-pill px-4 py-1.5 font-medium">
+          <Button onClick={() => openSettingsModal("trending")} className="mt-4">
             Choose topics →
-          </Link>
+          </Button>
         </div>
       )}
       {state.status === "error" && (
@@ -226,7 +342,11 @@ export default function TrendingPage() {
             </p>
           )}
           <OverviewStrip overview={state.dashboard.overview} generatedAt={state.dashboard.generatedAt} />
-          <TrendingWorkspace board={state.dashboard} />
+          <TrendingWorkspace
+            board={state.dashboard}
+            autoSelected={anchorsOverridden === false}
+            onChangeFields={() => openSettingsModal("trending")}
+          />
         </>
       )}
     </div>

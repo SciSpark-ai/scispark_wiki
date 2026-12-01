@@ -20,13 +20,20 @@ export const PRICES: Record<string, { inPerM: number; outPerM: number }> = {
   // Anthropic
   "claude-opus-4-8": { inPerM: 5, outPerM: 25 },
   "claude-sonnet-5": { inPerM: 3, outPerM: 15 },
+  "claude-sonnet-4-5": { inPerM: 3, outPerM: 15 },
   "claude-haiku-4-5": { inPerM: 1, outPerM: 5 },
+  "claude-3-5-haiku": { inPerM: 0.8, outPerM: 4 },
+  "claude-3.5-haiku": { inPerM: 0.8, outPerM: 4 },
   // OpenAI (frontier + mini/cheap class)
   "gpt-5.6-sol": { inPerM: 5, outPerM: 30 },
   "gpt-5.4-mini": { inPerM: 0.75, outPerM: 4.5 },
+  "gpt-4o": { inPerM: 2.5, outPerM: 10 },
+  "gpt-4o-mini": { inPerM: 0.15, outPerM: 0.6 },
   // Google Gemini (pro-class + flash-class, standard rate for prompts <=200k tokens)
   "gemini-3.1-pro-preview": { inPerM: 2, outPerM: 12 },
   "gemini-3.5-flash": { inPerM: 1.5, outPerM: 9 },
+  "gemini-2.5-pro": { inPerM: 1.25, outPerM: 10 },
+  "gemini-2.0-flash": { inPerM: 0.1, outPerM: 0.4 },
 }
 
 export function estimateCostUsd(model: string, usage: LLMUsage): number | null {

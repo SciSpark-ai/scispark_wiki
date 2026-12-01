@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest"
 import type { Bundle } from "../../vault/bundle"
 import type { Frontmatter, WikiPage } from "../../vault/types"
-import { deriveWikiDashboard } from "../dashboard"
+import { deriveWikiDashboard, filterBundleByProject } from "../dashboard"
 
 const fm = (type: string, title: string, extra: Partial<Frontmatter> = {}): Frontmatter => ({
   type,
@@ -354,5 +354,48 @@ describe("deriveWikiDashboard — empty bundle", () => {
     expect(dashboard.shelves).toEqual({ saved: [], enriched: [], ingested: [] })
     expect(dashboard.sections).toEqual([])
     expect(dashboard.recent).toEqual([])
+  })
+})
+
+describe("filterBundleByProject & deriveWikiDashboard projectId filter", () => {
+  it("returns the input bundle by reference when projectId is null, undefined, or blank", () => {
+    const bundle = bundleFromPages([
+      { id: "wiki/papers/a", frontmatter: fm("paper", "A", { projects: ["proj-1"] }) },
+    ])
+    expect(filterBundleByProject(bundle, null)).toBe(bundle)
+    expect(filterBundleByProject(bundle, undefined)).toBe(bundle)
+    expect(filterBundleByProject(bundle, "   ")).toBe(bundle)
+  })
+
+  it("scopes stats, shelves, sections, recent, and links strictly to pages in the selected project", () => {
+    const bundle: Bundle = {
+      ...bundleFromPages([
+        { id: "wiki/papers/p1", frontmatter: fm("paper", "Track A Paper", { status: "ingested", updated: "2026-07-10", projects: ["proj-a"] }) },
+        { id: "wiki/concepts/c1", frontmatter: fm("concept", "Track A Concept", { updated: "2026-07-11", projects: ["proj-a", "proj-b"] }) },
+        { id: "wiki/papers/p2", frontmatter: fm("paper", "Track B Paper", { status: "saved", updated: "2026-07-12", projects: ["proj-b"] }) },
+        { id: "wiki/notes/n1", frontmatter: fm("note", "Unscoped Note", { updated: "2026-07-13" }) },
+        { id: "wiki/notes/bad", frontmatter: fm("note", "Malformed", { projects: [42, "proj-a"] as unknown as string[] }) },
+      ]),
+      links: [
+        { from: "wiki/papers/p1", to: "wiki/concepts/c1" },
+        { from: "wiki/papers/p1", to: "wiki/papers/p2" },
+      ],
+    }
+
+    const filtered = filterBundleByProject(bundle, "proj-a")
+    expect([...filtered.pages.keys()].sort()).toEqual(["wiki/concepts/c1", "wiki/papers/p1"])
+    expect(filtered.links).toEqual([{ from: "wiki/papers/p1", to: "wiki/concepts/c1" }])
+
+    const dashboard = deriveWikiDashboard(bundle, { projectId: "proj-a" })
+    expect(dashboard.stats).toEqual({
+      papers: { saved: 0, enriched: 0, ingested: 1, total: 1 },
+      knowledge: 1,
+      ideas: 0,
+      notes: 0,
+    })
+    expect(dashboard.shelves.ingested.map((entry) => entry.id)).toEqual(["wiki/papers/p1"])
+    expect(dashboard.shelves.saved).toEqual([])
+    expect(dashboard.sections.map((section) => section.type)).toEqual(["concept"])
+    expect(dashboard.recent.map((entry) => entry.id)).toEqual(["wiki/concepts/c1", "wiki/papers/p1"])
   })
 })

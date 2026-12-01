@@ -78,10 +78,12 @@ export async function reconcileNativeAccounting(ctx: WorkflowContext, runId: str
           const localRow = local.find(item => item.id === id)
           if (nativeRow) {
             const subscription = nativeRow.billingMode === "subscription"
+            const unpriced = !subscription && nativeRow.reservedUsd === null
             const billed = (await new Meter(ctx.storage).recordsForDay(nativeRow.day)).find(record => record.runId === id)
             const knownBill = billed && (subscription ? billed.costUsd === null && billed.usage?.billingMode === "subscription"
+              : unpriced ? billed.costUsd === null
               : typeof billed.costUsd === "number" && Number.isFinite(billed.costUsd) && billed.costUsd >= 0)
-            costUsd = subscription ? null : knownBill ? billed!.costUsd : nativeRow.costUsd ?? nativeRow.reservedUsd
+            costUsd = subscription || unpriced ? null : knownBill ? billed!.costUsd : nativeRow.costUsd ?? nativeRow.reservedUsd
             if (nativeRow.state === "reserved") {
               if (!knownBill && mode !== "acknowledge") continue
               await writeNativeReservation(ctx.storage, { ...nativeRow, state: knownBill ? "settled" : "acknowledged", costUsd })

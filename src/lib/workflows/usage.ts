@@ -87,14 +87,18 @@ export async function reserveAttempt(ctx: WorkflowContext, runId: string, stepIn
     }
     if (cancellationPending) throw new Error("Workflow cancellation is pending")
     if (["completed", "failed", "cancelled"].includes(run.status)) throw new Error("Workflow run is terminal")
-    if (run.model.engine === "api" && estimate.modelCalls > 0 && estimate.costUsd === null) throw new Error("Configure scoped pricing before an API attempt")
+    if (run.model.engine === "api" && estimate.accountingOwner === "workflow" && estimate.modelCalls > 0 && estimate.costUsd === null) throw new Error("Configure scoped pricing before an API attempt")
     if (run.model.engine !== "api" && estimate.costUsd !== null) throw new Error("Subscription cost must remain null")
     const used = totals(journal, run.model.engine !== "api"), cap = journal.allowance
     if (used.uncertain) throw new Error("A previous attempt has an uncertain outcome; reconcile before dispatch")
     if (!["queued", "running"].includes(run.status)) throw new Error("Workflow is paused or requires user action")
+    const costExceeded = cap.costUsd !== null && (
+      (estimate.accountingOwner === "workflow" && used.costUsd === null && run.model.engine === "api")
+      || (estimate.costUsd !== null && (used.costUsd ?? 0) + used.heldCostUsd + estimate.costUsd > cap.costUsd)
+    )
     if (used.modelCalls + estimate.modelCalls > cap.modelCalls || used.commandCalls + estimate.commandCalls > cap.commandCalls
       || used.activeSeconds + used.heldActiveSeconds + estimate.activeSeconds > cap.activeSeconds
-      || (cap.costUsd !== null && ((used.costUsd === null && run.model.engine === "api") || (used.costUsd ?? 0) + used.heldCostUsd + (estimate.costUsd ?? 0) > cap.costUsd))) throw new WorkflowLimitError("Workflow allowance limit reached", runId, step.id)
+      || costExceeded) throw new WorkflowLimitError("Workflow allowance limit reached", runId, step.id)
     if (estimate.accountingOwner === "workflow" && run.model.engine === "api" && estimate.modelCalls > 0) {
       const meter = new Meter(ctx.storage), settings = await loadSettings(ctx.storage)
       const daily = await meter.spendingToday()
@@ -137,9 +141,12 @@ export async function settleAttempt(ctx: WorkflowContext, input: AttemptTicket, 
         financialLedgerRef: result.financialLedgerRef ?? row.result.financialLedgerRef })
     }
     row.result = result
-    row.state = result.outcome === "unknown" || (run.model.engine === "api" && ticket.estimate.modelCalls > 0 && result.costUsd === null)
+    const unpricedNative = ticket.estimate.accountingOwner === "native" && ticket.estimate.costUsd === null
+    row.state = result.outcome === "unknown"
+      || (run.model.engine === "api" && !unpricedNative && ticket.estimate.modelCalls > 0 && result.costUsd === null)
       || result.modelCalls > ticket.estimate.modelCalls || result.commandCalls > ticket.estimate.commandCalls
-      || result.activeSeconds > ticket.estimate.activeSeconds || (result.costUsd ?? 0) > (ticket.estimate.costUsd ?? 0) ? "unknown" : "known"
+      || result.activeSeconds > ticket.estimate.activeSeconds
+      || (!unpricedNative && (result.costUsd ?? 0) > (ticket.estimate.costUsd ?? 0)) ? "unknown" : "known"
     await persist(ctx, run, journal)
   })
 }

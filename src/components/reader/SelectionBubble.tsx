@@ -16,6 +16,7 @@ export interface SelectionBubbleProps {
 
 const VERTICAL_GAP = 10
 const MIN_EDGE_MARGIN = 8
+const FALLBACK_SELECTION_HEIGHT = 24
 
 /**
  * Floating bubble anchored to the current text selection, offering the
@@ -27,11 +28,11 @@ const MIN_EDGE_MARGIN = 8
  * itself on outside-click or scroll by collapsing the *native* browser
  * selection (`window.getSelection()?.removeAllRanges()`) rather than
  * calling back into the parent directly. `HtmlSurface`/`PdfSurface` both
- * treat a collapsed selection as `onSelectionChange(null)` /
- * `onSelect`-silence, so the parent's `selection` state (and therefore this
- * bubble) clears itself through the same path a real deselection would.
- * This keeps the bubble's "am I still showing a live selection?" state in
- * one place — the actual DOM selection — instead of two.
+ * treat a collapsed selection as `onSelectionChange(null)`, so the parent's
+ * `selection` state (and therefore this bubble) clears itself through the
+ * same path a real deselection would. This keeps the bubble's "am I still
+ * showing a live selection?" state in one place — the actual DOM selection
+ * — instead of two.
  */
 export default function SelectionBubble({ selection, onAsk, onHighlight, onCapture, onSaveToNote }: SelectionBubbleProps) {
   const bubbleRef = useRef<HTMLDivElement | null>(null)
@@ -40,8 +41,33 @@ export default function SelectionBubble({ selection, onAsk, onHighlight, onCaptu
     const bubble = bubbleRef.current
     if (!selection || !bubble) return
     const rect = bubble.getBoundingClientRect()
-    bubble.style.left = `${Math.max(MIN_EDGE_MARGIN, Math.min(selection.rectLeft, window.innerWidth - rect.width - MIN_EDGE_MARGIN))}px`
-    bubble.style.top = `${Math.max(MIN_EDGE_MARGIN, selection.rectTop - rect.height - VERTICAL_GAP)}px`
+    const maxLeft = Math.max(MIN_EDGE_MARGIN, window.innerWidth - rect.width - MIN_EDGE_MARGIN)
+    const left = Math.max(MIN_EDGE_MARGIN, Math.min(selection.rectLeft, maxLeft))
+
+    const aboveTop = selection.rectTop - rect.height - VERTICAL_GAP
+    let top: number
+    let placement: "above" | "below"
+    if (aboveTop >= MIN_EDGE_MARGIN) {
+      top = aboveTop
+      placement = "above"
+    } else {
+      let selectionBottom = selection.rectBottom
+      if (selectionBottom == null) {
+        const nativeSelection = window.getSelection()
+        if (nativeSelection && nativeSelection.rangeCount > 0) {
+          const liveRect = nativeSelection.getRangeAt(0).getBoundingClientRect()
+          if (liveRect.bottom > liveRect.top) selectionBottom = liveRect.bottom
+        }
+      }
+      const belowTop = (selectionBottom ?? selection.rectTop + FALLBACK_SELECTION_HEIGHT) + VERTICAL_GAP
+      const maxTop = Math.max(MIN_EDGE_MARGIN, window.innerHeight - rect.height - MIN_EDGE_MARGIN)
+      top = Math.max(MIN_EDGE_MARGIN, Math.min(belowTop, maxTop))
+      placement = "below"
+    }
+
+    bubble.style.left = `${left}px`
+    bubble.style.top = `${top}px`
+    bubble.dataset.placement = placement
   }, [selection])
 
   useEffect(() => {

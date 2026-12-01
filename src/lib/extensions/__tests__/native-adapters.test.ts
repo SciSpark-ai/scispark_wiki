@@ -519,3 +519,81 @@ it("rejects injected approval at generic start before preparing or dispatching a
   expect(await ctx.storage.list(".scispark/tool-runs/start-operations/")).toEqual([])
   expect(await ctx.storage.list(".scispark/reviews/")).toEqual([])
 })
+
+it("runs multi-call native find-papers and idea-spark with unpriced OpenRouter/custom-URL API models, reporting null cost while enforcing call limits", async () => {
+  const { ctx } = await nativeFixture()
+  for (const path of await ctx.storage.list(".scispark/tool-runs/")) await ctx.storage.delete(path)
+  await saveSettings(ctx.storage, {
+    ...DEFAULT_SETTINGS,
+    keys: { openrouter: "sk-or-test" },
+    tierModels: {
+      fast: { provider: "openrouter", model: "deepseek/deepseek-chat" },
+      strong: { provider: "openrouter", model: "deepseek/deepseek-r1" },
+    },
+    dailyBudgetUsd: 5,
+  })
+  const openrouterCompletion = (json: unknown, model: string): LLMResult => ({
+    json, text: JSON.stringify(json), model, provider: "openrouter", stopReason: "end_turn", usage: { inputTokens: 30, outputTokens: 15 },
+  })
+  const searchProvider = {
+    id: "openrouter" as const,
+    complete: vi.fn()
+      .mockResolvedValueOnce(openrouterCompletion({ interpretation: "Speech", sort: "relevance", fromDate: null, queries: [{ source: "arxiv", query: "speech", rationale: "Relevant" }] }, "deepseek/deepseek-chat"))
+      .mockResolvedValueOnce(openrouterCompletion({ items: [{ key: "doi:10.1/or", score: 90, whyMatch: "Speech" }] }, "deepseek/deepseek-chat")),
+  }
+  const sparkProvider = {
+    id: "openrouter" as const,
+    complete: vi.fn().mockResolvedValueOnce(openrouterCompletion({ seeds: [{ title: "Idea", hook: "Hook", rationale: "Why", groundingPageIds: [] }] }, "deepseek/deepseek-r1")),
+  }
+  setSkillTestOverrides({
+    providerOverride: { fast: searchProvider, strong: sparkProvider },
+    searchFn: async () => [{ ids: { doi: "10.1/or" }, title: "Speech model", abstract: "Speech", authors: [], fields: [], source: "arxiv" }],
+  })
+  const searchRun = await startNativeWorkflow(ctx, "find-papers", { query: "speech" })
+  await waitForWorkflowIdle()
+  expect((await observeRun(ctx, searchRun.id)).status).toBe("completed")
+  expect((await getRunUsage(ctx, searchRun.id))).toMatchObject({ modelCalls: 2, costUsd: null, uncertain: false })
+
+  const sparkRun = await startNativeWorkflow(ctx, "idea-spark", { mode: "quick", direction: "Sparse attention" })
+  await waitForWorkflowIdle()
+  expect((await observeRun(ctx, sparkRun.id)).status).toBe("completed")
+  expect((await getRunUsage(ctx, sparkRun.id))).toMatchObject({ modelCalls: 1, costUsd: null, uncertain: false })
+
+  const meter = new Meter(ctx.storage)
+  expect(await meter.spendingToday()).toEqual({ totalUsd: null, knownUsd: 0, unpricedCount: 3 })
+  expect(await meter.nativeReservationsToday()).toBe(0)
+
+  // Still enforces modelCalls allowance limit on unpriced native API models
+  const { startRun } = await import("../../workflows/coordinator")
+  const sparkTool = NATIVE_TOOL_MANIFESTS.find(item => item.ref.skillId === "idea-spark")!.ref
+  const cappedRun = await startRun(ctx, {
+    operationId: randomUUID(), tool: sparkTool, input: { mode: "quick", direction: "Capped" },
+    contextRefs: [], writeIntent: "outputs_only", allowance: { modelCalls: 0 },
+  })
+  await waitForWorkflowIdle()
+  expect((await observeRun(ctx, cappedRun.id)).status).toBe("needs_attention")
+  expect((await getRunUsage(ctx, cappedRun.id)).modelCalls).toBe(0)
+  expect(sparkProvider.complete).toHaveBeenCalledTimes(1)
+})
+
+it("reconciles lost-response unpriced native API attempts with null cost", async () => {
+  const folder = await mkdtemp(join(tmpdir(), "scispark-native-unpriced-lost-")); temporaryRoots.push(folder)
+  const { ctx, run } = workflowFixture(); ctx.storage = new NodeFsVaultStorage(folder)
+  await saveSettings(ctx.storage, {
+    ...DEFAULT_SETTINGS,
+    keys: { openai: "sk-custom" },
+    tierModels: { fast: { provider: "openai", model: "custom-model" }, strong: { provider: "openai", model: "custom-model" } },
+    baseUrls: { openai: "https://custom.invalid/v1" },
+  })
+  run.tool = NATIVE_TOOL_MANIFESTS[3].ref
+  run.model = await resolveRunModel(ctx, run.tool)
+  expect(run.model.scopedPrices).toEqual({})
+  await writeRun(ctx, run)
+  const provider = { id: "openai" as const, complete: vi.fn(async () => { throw new Error("Lost response") }) }
+  await withRunAttemptScope(ctx, run.id, () => runSkill({ skill: sampleSkill, input: {}, storage: ctx.storage, providerOverride: { strong: provider } }))
+  const reopened = { ...ctx, storage: new NodeFsVaultStorage(folder) }
+  expect((await getRunUsage(reopened, run.id)).uncertain).toBe(true)
+  const acknowledged = await reconcileNativeAccounting(reopened, run.id, randomUUID(), "acknowledge")
+  expect(acknowledged).toMatchObject({ uncertain: false, modelCalls: 1, costUsd: null })
+  expect(provider.complete).toHaveBeenCalledTimes(1)
+})

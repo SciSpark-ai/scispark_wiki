@@ -2,6 +2,7 @@
 
 import Link from "next/link"
 import type { Seed } from "@/lib/spark/quick"
+import { displayTitle } from "@/lib/papers/title"
 import { formatGroundingCount } from "@/lib/spark/ui-format"
 import { wikiHref } from "@/lib/wiki/href"
 
@@ -36,7 +37,7 @@ interface SeedCardProps {
 export function SeedCard({ seed, saveState, onSave, onDevelop, developBusy, developDisabled }: SeedCardProps) {
   return (
     <div className="border border-border-warm rounded-card px-4 py-3 bg-light-surface">
-      <h3 className="font-heading text-[16px] text-espresso tracking-heading-card">{seed.title}</h3>
+      <h3 className="font-heading text-[16px] text-espresso tracking-heading-card">{displayTitle(seed.title)}</h3>
       <p className="mt-1 text-[13px]/[18px] text-espresso">{seed.hook}</p>
       <p className="mt-2 text-[13px]/[18px] text-muted-text">{seed.rationale}</p>
 
@@ -72,7 +73,7 @@ export function SeedCard({ seed, saveState, onSave, onDevelop, developBusy, deve
         </button>
       </div>
 
-      {saveState.status === "error" && <div className="mt-2 text-[12px] text-red-700">{saveState.message}</div>}
+      {saveState.status === "error" && <div role="alert" className="mt-2 text-[12px] text-accent-ink">{saveState.message}</div>}
     </div>
   )
 }

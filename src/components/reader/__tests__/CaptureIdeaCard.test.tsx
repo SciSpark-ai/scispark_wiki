@@ -98,4 +98,57 @@ describe("CaptureIdeaCard", () => {
     const save = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.startsWith("Saving"))!
     expect((save as HTMLButtonElement).disabled).toBe(true)
   })
+
+  it("uses rounded-[12px] on the textarea and semantic token on inline errors", () => {
+    const { host } = mount(
+      <CaptureIdeaCard {...BASE} error="write failed" onSave={() => {}} onCancel={() => {}} />,
+    )
+    const textarea = host.querySelector("textarea")!
+    expect(textarea.className).toContain("rounded-[12px]")
+    expect(textarea.className).not.toContain("rounded-card")
+
+    const alert = host.querySelector('[role="alert"]')!
+    expect(alert.className).toContain("text-accent-ink")
+    expect(alert.className).not.toContain("text-red-")
+  })
+
+  it("clamps card position inside viewport right and bottom edges", () => {
+    const origWidth = window.innerWidth
+    const origHeight = window.innerHeight
+    Object.defineProperty(window, "innerWidth", { value: 600, configurable: true })
+    Object.defineProperty(window, "innerHeight", { value: 500, configurable: true })
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 320,
+      bottom: 220,
+      width: 320,
+      height: 220,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    } as DOMRect)
+
+    try {
+      const { host } = mount(
+        <CaptureIdeaCard
+          {...BASE}
+          anchorLeft={550}
+          anchorTop={460}
+          onSave={() => {}}
+          onCancel={() => {}}
+        />,
+      )
+      const dialog = host.querySelector<HTMLElement>('[role="dialog"]')!
+      // Clamped horizontally: 600 - 320 - 8 = 272px
+      expect(dialog.style.left).toBe("272px")
+      // Flips above anchor when below overflows bottom: 460 - 220 - 12 = 228px
+      expect(Number.parseFloat(dialog.style.top) + 220).toBeLessThanOrEqual(500 - 8)
+      expect(Number.parseFloat(dialog.style.top)).toBeGreaterThanOrEqual(8)
+    } finally {
+      rectSpy.mockRestore()
+      Object.defineProperty(window, "innerWidth", { value: origWidth, configurable: true })
+      Object.defineProperty(window, "innerHeight", { value: origHeight, configurable: true })
+    }
+  })
 })

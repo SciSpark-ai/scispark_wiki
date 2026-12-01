@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { resolve } from "node:path"
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { join, resolve } from "node:path"
 import { tmpdir } from "node:os"
 import { z } from "zod"
 import { DEFAULT_ENGINES, EngineSettingsSchema } from "../contracts"
 import { engineEnvironment, runEngineProcess } from "../process"
-import { localEngineStatus, supportedVersion } from "../status"
+import { clearLocalEngineStatusCache, extractJsonObject, localEngineStatus, sanitizeDiagnostic, supportedVersion } from "../status"
 import { CompletionEvents, completionArguments, LocalEngineProvider } from "../local-provider"
+import { LLMError } from "../../llm/types"
 import { DEFAULT_SETTINGS, loadSettings, saveSettings, resolveTier, buildProvider, isAiReady } from "../../llm/settings"
 import { MemoryVaultStorage } from "../../vault/memory-storage"
 import { runSkill } from "../../skills/runner"
@@ -22,7 +24,21 @@ function fixtures() {
   vi.stubEnv("SCISPARK_CODEX_PATH", resolve("e2e/fixtures/engines/codex.mjs"))
   vi.stubEnv("SCISPARK_CLAUDE_PATH", resolve("e2e/fixtures/engines/claude.mjs"))
 }
-afterEach(() => { vi.unstubAllEnvs(); setServerVaultForTests(null) })
+const tempDirs: string[] = []
+afterEach(async () => {
+  vi.unstubAllEnvs()
+  clearLocalEngineStatusCache()
+  setServerVaultForTests(null)
+  await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
+})
+async function makeMockCli(scriptBody: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "scispark-cli-"))
+  tempDirs.push(dir)
+  const file = join(dir, "cli.mjs")
+  await writeFile(file, `#!/usr/bin/env node\n${scriptBody}\n`, "utf8")
+  await chmod(file, 0o755)
+  return file
+}
 const request = { messages: [{ role: "user" as const, content: "Please return ready" }], maxTokens: 256 }
 const schema = z.object({ message: z.literal("ready") }).strict()
 
@@ -119,17 +135,149 @@ describe("engine boundary", () => {
     expect(events.failureMessage).toContain("rejected the response schema")
     expect(events.failureMessage).not.toContain("DO-NOT-LEAK")
   })
-  it("does not inherit credentials, endpoints or agent customizations", () => {
-    const env = engineEnvironment({ NODE_ENV: "test", HOME: "/tmp", PATH: "/usr/bin", OPENAI_API_KEY: "secret", ANTHROPIC_API_KEY: "secret", CLAUDECODE: "1", CODEX_HOME: "/private", NODE_OPTIONS: "--require malicious", ANTHROPIC_BASE_URL: "evil" })
+  it("does not inherit credentials, endpoints or agent customizations, while preserving proxy/config vars and expanded PATH", () => {
+    const env = engineEnvironment({
+      NODE_ENV: "test", HOME: "/users/researcher", PATH: "/usr/bin:/usr/local/bin",
+      HTTP_PROXY: "http://proxy.corp:8080", HTTPS_PROXY: "http://proxy.corp:8443", ALL_PROXY: "socks5://proxy.corp:1080", NO_PROXY: "localhost,127.0.0.1",
+      http_proxy: "http://lower:8080", https_proxy: "http://lower:8443", all_proxy: "socks5://lower:1080", no_proxy: "localhost",
+      CLAUDE_CONFIG_DIR: "/users/researcher/.claude-alt", XDG_CONFIG_HOME: "/users/researcher/.config",
+      SSL_CERT_FILE: "/etc/ssl/corp.pem", NODE_EXTRA_CA_CERTS: "/etc/ssl/extra.pem",
+      OPENAI_API_KEY: "secret", ANTHROPIC_API_KEY: "secret", CLAUDECODE: "1", CODEX_HOME: "/private", NODE_OPTIONS: "--require malicious", ANTHROPIC_BASE_URL: "evil",
+    })
     for (const key of ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CLAUDECODE", "CODEX_HOME", "NODE_OPTIONS", "ANTHROPIC_BASE_URL"]) expect(env[key]).toBeUndefined()
+    for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"]) {
+      expect(env[key]).toBeTruthy()
+    }
+    const dirs = (env.PATH ?? "").split(":")
+    expect(dirs).toEqual(expect.arrayContaining([
+      "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin",
+      "/users/researcher/.npm-global/bin", "/users/researcher/.volta/bin",
+      "/users/researcher/.fnm/current/bin", "/users/researcher/.bun/bin", "/users/researcher/.local/bin",
+    ]))
+    expect(dirs.filter((d) => d === "/usr/local/bin")).toHaveLength(1)
   })
-  it("rejects unvalidated command configuration and unsupported versions", () => {
+  it("rejects unvalidated command configuration and uses lower-bound version checks", () => {
     expect(EngineSettingsSchema.safeParse({ ...DEFAULT_ENGINES, executable: "evil" }).success).toBe(false)
     expect(supportedVersion("codex", "0.100.0")).toBe(false)
+    expect(supportedVersion("codex", "0.145.9")).toBe(false)
     expect(supportedVersion("codex", "0.146.0")).toBe(true)
     expect(supportedVersion("codex", "0.159.0")).toBe(true)
-    expect(supportedVersion("codex", "0.160.0")).toBe(false)
+    expect(supportedVersion("codex", "0.160.0")).toBe(true)
+    expect(supportedVersion("codex", "1.0.0")).toBe(true)
     expect(supportedVersion("claude-code", "2.1.209")).toBe(false)
+    expect(supportedVersion("claude-code", "2.0.999")).toBe(false)
+    expect(supportedVersion("claude-code", "2.1.210")).toBe(true)
+    expect(supportedVersion("claude-code", "2.2.0")).toBe(true)
+    expect(supportedVersion("claude-code", "3.0.0")).toBe(true)
+  })
+  it("preserves specific LLMError messages thrown from onLine and stops processing buffered lines", async () => {
+    const seen: string[] = []
+    await expect(runEngineProcess({
+      executable: process.execPath,
+      args: ["-e", 'process.stdout.write("line1\\nline2\\nline3\\n")'],
+      cwd: tmpdir(),
+      timeoutMs: 5_000,
+      onLine(line) {
+        seen.push(line)
+        throw new LLMError("Specific local protocol error")
+      },
+    })).rejects.toThrow("Specific local protocol error")
+    expect(seen).toEqual(["line1"])
+  })
+  it("clears structuredBlock on content_block_stop and keeps streamed text when Claude result is empty", () => {
+    const onText = vi.fn()
+    const events = new CompletionEvents("claude-code", onText)
+    const send = (event: object) => events.accept(JSON.stringify({ type: "stream_event", event }))
+    send({ type: "content_block_start", index: 0, content_block: { type: "tool_use", name: "StructuredOutput" } })
+    send({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"answer":"kept"}' } })
+    send({ type: "content_block_stop", index: 0 })
+    // A subsequent delta at the same index after stop must not append to the closed structured block.
+    send({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: "TRAILING" } })
+    events.accept(JSON.stringify({ type: "result", subtype: "success", result: "", usage: { input_tokens: 10, output_tokens: 5 } }))
+    expect(events.done).toBe(true)
+    expect(events.failed).toBe(false)
+    expect(events.text).toBe('{"answer":"kept"}')
+  })
+  it("parses fenced JSON from Codex prompt-JSON fallback via parseJsonLoosely", async () => {
+    const cli = await makeMockCli(`
+      const args = process.argv.slice(2);
+      if (args.includes("--version")) { console.log("codex-cli 0.160.0"); process.exit(0); }
+      if (args.includes("status")) { console.log("Logged in using ChatGPT"); process.exit(0); }
+      if (args[0] === "app-server") {
+        const { createInterface } = await import("node:readline");
+        for await (const line of createInterface({ input: process.stdin })) {
+          const m = JSON.parse(line);
+          if (m.method === "initialize") console.log(JSON.stringify({ id: m.id, result: {} }));
+          else if (m.method === "model/list") console.log(JSON.stringify({ id: m.id, result: { data: [{ model: "model", displayName: "model" }], nextCursor: null } }));
+        }
+        process.exit(0);
+      }
+      for await (const _ of process.stdin) {}
+      console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Here is the JSON:\\n\`\`\`json\\n{\\"message\\":\\"ready\\"}\\n\`\`\`" } }));
+      console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 12, output_tokens: 8 } }));
+    `)
+    vi.stubEnv("SCISPARK_CODEX_PATH", cli)
+    const provider = new LocalEngineProvider("codex", DEFAULT_ENGINES)
+    const optional = z.object({ message: z.literal("ready"), extra: z.string().optional() })
+    const result = await completeStructured(provider, "model", request, optional)
+    expect(result.value).toEqual({ message: "ready" })
+  })
+  it("parses Claude auth status resiliently across subscription auth methods, redacts diagnostics, and caches with fresh bypass", async () => {
+    expect(extractJsonObject('Update available: 2.2.1\n{"loggedIn":true,"authMethod":"oauth"}\nDone')).toEqual({ loggedIn: true, authMethod: "oauth" })
+    expect(sanitizeDiagnostic('token=sk-ant-1234567890 email="user@example.com" Bearer secret.jwt.here')).not.toContain("sk-ant-1234567890")
+    expect(sanitizeDiagnostic('token=sk-ant-1234567890 email="user@example.com" Bearer secret.jwt.here')).not.toContain("user@example.com")
+
+    for (const authMethod of ["claude.ai", "oauth", "firstParty", "claude_ai"]) {
+      clearLocalEngineStatusCache()
+      const cli = await makeMockCli(`
+        const args = process.argv.slice(2);
+        if (args.includes("--version")) { console.log("2.2.0 (Claude Code)"); process.exit(0); }
+        console.log("Notice: checking auth {info}");
+        console.log(JSON.stringify({ loggedIn: true, authMethod: ${JSON.stringify(authMethod)}, email: "private@example.com" }));
+        console.log("Done");
+      `)
+      vi.stubEnv("SCISPARK_CLAUDE_PATH", cli)
+      const status = await localEngineStatus("claude-code")
+      expect(status.state).toBe("ready")
+      expect(status.version).toBe("2.2.0")
+      expect(status.detail).toBeUndefined()
+    }
+
+    // API-key session is rejected with sanitized diagnostic detail (never email or token)
+    clearLocalEngineStatusCache()
+    const counterDir = await mkdtemp(join(tmpdir(), "scispark-count-"))
+    tempDirs.push(counterDir)
+    const countFile = join(counterDir, "count.txt")
+    const cli = await makeMockCli(`
+      import { appendFileSync } from "node:fs";
+      const args = process.argv.slice(2);
+      if (args.includes("--version")) {
+        appendFileSync(${JSON.stringify(countFile)}, "v\\n");
+        console.log("2.2.3 (Claude Code)");
+        process.exit(0);
+      }
+      console.error("stderr warning api_key=sk-ant-secret123456789 user@example.com");
+      console.log(JSON.stringify({ loggedIn: true, authMethod: "api_key", email: "user@example.com", orgName: "SecretOrg" }));
+    `)
+    vi.stubEnv("SCISPARK_CLAUDE_PATH", cli)
+    const first = await localEngineStatus("claude-code")
+    expect(first.state).toBe("signed-out")
+    expect(first.detail).toContain("authMethod=api_key")
+    expect(first.detail).not.toContain("user@example.com")
+    expect(first.detail).not.toContain("sk-ant-secret123456789")
+    expect(first.detail).not.toContain("SecretOrg")
+
+    // Second call hits TTL cache (no extra subprocess spawn)
+    const cached = await localEngineStatus("claude-code")
+    expect(cached).toEqual(first)
+    const { readFile } = await import("node:fs/promises")
+    expect((await readFile(countFile, "utf8")).trim().split("\n")).toHaveLength(1)
+
+    // Explicit { fresh: true } and POST /api/settings/engines bypass cache
+    await localEngineStatus("claude-code", { fresh: true })
+    expect((await readFile(countFile, "utf8")).trim().split("\n")).toHaveLength(2)
+    await statusRoute.POST(new Request("http://localhost/api/settings/engines", { method: "POST", headers: { host: "localhost" }, body: JSON.stringify({ engine: "claude-code" }) }))
+    expect((await readFile(countFile, "utf8")).trim().split("\n")).toHaveLength(3)
   })
   it("ignores reasoning and rejects unexpected tool execution", () => {
     const onText = vi.fn(); const events = new CompletionEvents("codex", onText)

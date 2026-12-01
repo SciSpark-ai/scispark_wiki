@@ -1,7 +1,8 @@
 import { clampLimit, SOURCE_FETCH_TIMEOUT_MS } from "./types"
 import { openAlexSubfield } from "../trending/openalex-subfields"
 import { openAlexField } from "../trending/openalex-fields"
-import { PaperSourceError, nonEmpty, normalizeDoi, type PaperAuthor, type PaperRecord } from "./types"
+import { PaperSourceError, nonEmpty, normalizeDoi, type PaperAuthor, type PaperRecord, type PaperSourceQuality } from "./types"
+import { feedExclusionReason } from "./eligibility"
 
 const OPENALEX_WORKS_URL = "https://api.openalex.org/works"
 const MAX_FIELDS = 5
@@ -18,8 +19,17 @@ interface OpenAlexAuthorship {
   author?: OpenAlexAuthor | null
 }
 
+interface OpenAlexSourceSummaryStats {
+  "2yr_mean_citedness"?: number | null
+  h_index?: number | null
+}
+
 interface OpenAlexSource {
   display_name?: string | null
+  is_core?: boolean | null
+  is_in_doaj?: boolean | null
+  type?: string | null
+  summary_stats?: OpenAlexSourceSummaryStats | null
 }
 
 interface OpenAlexPrimaryLocation {
@@ -40,6 +50,11 @@ interface OpenAlexIds {
   doi?: string | null
 }
 
+export interface OpenAlexCountByYear {
+  year?: number | null
+  cited_by_count?: number | null
+}
+
 interface OpenAlexWork {
   type?: string | null
   is_retracted?: boolean
@@ -53,8 +68,18 @@ interface OpenAlexWork {
   open_access?: OpenAlexOpenAccess | null
   authorships?: OpenAlexAuthorship[] | null
   cited_by_count?: number | null
+  counts_by_year?: OpenAlexCountByYear[] | null
   topics?: OpenAlexTopic[] | null
   abstract_inverted_index?: Record<string, number[]> | null
+}
+
+export interface BreakoutWorkCandidate {
+  type?: string | null
+  is_retracted?: boolean
+  publication_year?: number | null
+  publication_date?: string | null
+  cited_by_count?: number | null
+  counts_by_year?: OpenAlexCountByYear[] | null
 }
 
 interface OpenAlexWorksResponse {
@@ -92,11 +117,151 @@ export interface TopCitedWorksQuery {
   fromDate: string
   toDate: string
   limit?: number
+  /**
+   * When true, exclude non-research breakout work types and misdated /
+   * re-indexed historical works whose `counts_by_year` show citations before
+   * publication or large unattributed historical citation totals.
+   */
+  excludeAnomalousCitations?: boolean
 }
 
 /** Drops OpenAlex's journal-/issue-level records, which are venues rather than papers. */
 const NON_PARATEXT_FILTER = "is_paratext:false"
+/** Drops retracted records at query time so citation-ranked strips never surface them. */
+const NON_RETRACTED_FILTER = "is_retracted:false"
 const CITED_BY_COUNT_DESC = "cited_by_count:desc"
+
+/**
+ * Valid OpenAlex `/works` `type` values excluded from citation-ranked breakout
+ * strips. Comma-chained as `type:!<v>` (logical AND in OpenAlex's filter
+ * syntax) so books, chapters, reference entries, datasets, errata, editorials,
+ * paratext, letters, and peer-review reports don't hijack "Highly cited papers".
+ */
+const BREAKOUT_EXCLUDED_OPENALEX_TYPES = [
+  "book",
+  "book-chapter",
+  "reference-entry",
+  "dataset",
+  "erratum",
+  "editorial",
+  "paratext",
+  "letter",
+  "peer-review",
+] as const
+
+const normalizeType = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "")
+
+const NON_RESEARCH_BREAKOUT_TYPES = new Set([
+  "book",
+  "bookchapter",
+  "bookreview",
+  "referenceentry",
+  "dataset",
+  "libguides",
+  "erratum",
+  "publishederratum",
+  "editorial",
+  "paratext",
+  "letter",
+  "comment",
+  "peerreview",
+  "reviewerreport",
+  "retraction",
+  "retractionofpublication",
+  "retractedpublication",
+  "expressionofconcern",
+  "conferenceabstract",
+  "supplementarymaterials",
+  "supplement",
+  "other",
+])
+
+/** True when any publication type string names a non-research breakout work. */
+export function isNonResearchBreakoutType(types: readonly string[] | null | undefined): boolean {
+  if (!types || types.length === 0) return false
+  return types.some((t) => typeof t === "string" && NON_RESEARCH_BREAKOUT_TYPES.has(normalizeType(t)))
+}
+
+function parseIsoYear(date: string | null | undefined): number | undefined {
+  if (!date) return undefined
+  const match = /^(\d{4})/.exec(date.trim())
+  if (!match) return undefined
+  const year = Number(match[1])
+  return Number.isFinite(year) ? year : undefined
+}
+
+/**
+ * Pure anomaly check for citation-ranked recent breakout works.
+ *
+ * OpenAlex's `cited_by_count` is ALL-TIME cumulative citations. Re-indexed
+ * classic papers, new editions, datasets, books, or errata assigned a recent
+ * `publication_date` inherit thousands of historical citations and dominate a
+ * 90-day Top-5 strip. Returns a short reason string if the work should be
+ * excluded, or `null` when it passes all checks.
+ */
+export function breakoutAnomalyReason(
+  work: BreakoutWorkCandidate,
+  mapped: PaperRecord,
+  window: { fromDate: string; toDate: string },
+): string | null {
+  if (work.is_retracted || mapped.isRetracted) return "Retracted work"
+
+  const feedReason = feedExclusionReason(mapped)
+  if (feedReason) return feedReason
+
+  if (
+    (typeof work.type === "string" && isNonResearchBreakoutType([work.type])) ||
+    isNonResearchBreakoutType(mapped.publicationTypes)
+  ) {
+    return `Non-research breakout type: ${work.type ?? mapped.publicationTypes?.join(", ") ?? "unknown"}`
+  }
+
+  const fromYear = parseIsoYear(window.fromDate)
+  const explicitPubYear =
+    typeof work.publication_year === "number" && Number.isFinite(work.publication_year)
+      ? work.publication_year
+      : undefined
+
+  if (explicitPubYear !== undefined && fromYear !== undefined && explicitPubYear < fromYear) {
+    return `Publication year ${explicitPubYear} predates lookback window (${fromYear})`
+  }
+
+  const pubYear = explicitPubYear ?? parseIsoYear(work.publication_date ?? mapped.date)
+  const totalCitations =
+    typeof work.cited_by_count === "number" && Number.isFinite(work.cited_by_count)
+      ? work.cited_by_count
+      : (mapped.citationCount ?? 0)
+
+  if (pubYear !== undefined && Array.isArray(work.counts_by_year)) {
+    const counts = work.counts_by_year.filter(
+      (entry): entry is { year: number; cited_by_count: number } =>
+        entry != null &&
+        typeof entry.year === "number" &&
+        Number.isFinite(entry.year) &&
+        typeof entry.cited_by_count === "number" &&
+        Number.isFinite(entry.cited_by_count) &&
+        entry.cited_by_count >= 0,
+    )
+
+    const priorCitations = counts
+      .filter((entry) => entry.year < pubYear)
+      .reduce((sum, entry) => sum + entry.cited_by_count, 0)
+
+    if (priorCitations > 2 || (totalCitations > 0 && priorCitations / totalCitations > 0.1)) {
+      return `Anomalous citations before publication year ${pubYear} (${priorCitations} prior of ${totalCitations} total)`
+    }
+
+    const recentCitations = counts
+      .filter((entry) => entry.year >= pubYear - 1)
+      .reduce((sum, entry) => sum + entry.cited_by_count, 0)
+
+    if (totalCitations > 0 && recentCitations < totalCitations * 0.7 && totalCitations - recentCitations > 5) {
+      return `Unattributed historical citations (${recentCitations} recent vs ${totalCitations} total)`
+    }
+  }
+
+  return null
+}
 
 export interface OpenAlexDeps {
   fetchFn?: typeof fetch
@@ -198,7 +363,33 @@ function mapFields(topics: OpenAlexTopic[] | null | undefined): string[] {
     .map((t) => t.display_name)
 }
 
+function mapSourceQuality(source: OpenAlexSource | null | undefined): PaperSourceQuality | undefined {
+  if (!source) return undefined
+  const isCore = typeof source.is_core === "boolean" ? source.is_core : undefined
+  const citedness =
+    typeof source.summary_stats?.["2yr_mean_citedness"] === "number" &&
+    Number.isFinite(source.summary_stats["2yr_mean_citedness"])
+      ? source.summary_stats["2yr_mean_citedness"]
+      : undefined
+  const hIndex =
+    typeof source.summary_stats?.h_index === "number" &&
+    Number.isFinite(source.summary_stats.h_index)
+      ? source.summary_stats.h_index
+      : undefined
+  const isInDoaj = typeof source.is_in_doaj === "boolean" ? source.is_in_doaj : undefined
+  const sourceType = nonEmpty(source.type)
+  const quality: PaperSourceQuality = {
+    ...(isCore !== undefined ? { isCore } : {}),
+    ...(citedness !== undefined ? { twoYrMeanCitedness: citedness } : {}),
+    ...(hIndex !== undefined ? { hIndex } : {}),
+    ...(isInDoaj !== undefined ? { isInDoaj } : {}),
+    ...(sourceType !== undefined ? { sourceType } : {}),
+  }
+  return Object.keys(quality).length > 0 ? quality : undefined
+}
+
 function mapWork(work: OpenAlexWork): PaperRecord {
+  const sourceQuality = mapSourceQuality(work.primary_location?.source)
   return {
     ids: {
       doi: normalizeDoi(work.ids?.doi),
@@ -217,6 +408,7 @@ function mapWork(work: OpenAlexWork): PaperRecord {
     source: "openalex",
     publicationTypes: work.type ? [work.type] : undefined,
     isRetracted: work.is_retracted,
+    ...(sourceQuality ? { sourceQuality } : {}),
   }
 }
 
@@ -389,7 +581,10 @@ export async function searchOpenAlex(q: OpenAlexQuery, deps: OpenAlexDeps = {}):
  * is the most important paper of the fortnight.
  */
 export async function searchTopCitedWorks(q: TopCitedWorksQuery, deps: OpenAlexDeps = {}): Promise<PaperRecord[]> {
-  const filters = [NON_PARATEXT_FILTER]
+  const filters = [NON_PARATEXT_FILTER, NON_RETRACTED_FILTER]
+  if (q.excludeAnomalousCitations) {
+    filters.push(...BREAKOUT_EXCLUDED_OPENALEX_TYPES.map((type) => `type:!${type}`))
+  }
   if (q.topicId) filters.push(topicFilterClause(q.topicId))
   if (q.fieldId) filters.push(fieldFilterClause(q.fieldId))
   filters.push(...subfieldFilters(q))
@@ -398,7 +593,17 @@ export async function searchTopCitedWorks(q: TopCitedWorksQuery, deps: OpenAlexD
     sort: CITED_BY_COUNT_DESC,
   })
   const body = (await fetchOpenAlexJson(url, deps)) as OpenAlexWorksResponse
-  return (body.results ?? []).map(mapWork)
+  const works = body.results ?? []
+  if (!q.excludeAnomalousCitations) {
+    return works.map(mapWork)
+  }
+  const clean: PaperRecord[] = []
+  for (const work of works) {
+    const mapped = mapWork(work)
+    if (breakoutAnomalyReason(work, mapped, { fromDate: q.fromDate, toDate: q.toDate }) !== null) continue
+    clean.push(mapped)
+  }
+  return clean
 }
 
 /**

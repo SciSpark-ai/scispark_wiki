@@ -3,20 +3,25 @@ import { MemoryVaultStorage } from "../memory-storage"
 import { setServerVaultForTests } from "../../server/vault"
 import * as fileRoute from "../../../app/api/vault/file/route"
 import * as listRoute from "../../../app/api/vault/list/route"
+import * as bundleRoute from "../../../app/api/vault/bundle/route"
 import { storageContractTests } from "../storage-contract"
 import { RemoteVaultStorage } from "../remote-storage"
+import { loadBundle } from "../bundle"
+import { serializeDocument } from "../frontmatter"
 
 // A fetch that dispatches to the real route handlers in-process.
-function routeFetch(): typeof fetch {
+function routeFetch(onRequest?: (pathname: string) => void): typeof fetch {
   return (async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = new Request(String(input), init)
     const { pathname } = new URL(req.url)
+    onRequest?.(pathname)
     if (pathname === "/api/vault/file") {
       if (req.method === "GET") return fileRoute.GET(req)
       if (req.method === "PUT") return fileRoute.PUT(req)
       if (req.method === "DELETE") return fileRoute.DELETE(req)
     }
     if (pathname === "/api/vault/list") return listRoute.GET(req)
+    if (pathname === "/api/vault/bundle") return bundleRoute.GET(req)
     return new Response("not found", { status: 404 })
   }) as typeof fetch
 }
@@ -48,6 +53,53 @@ describe("RemoteVaultStorage (against real route handlers)", () => {
     // Broken code stored the bare global and did `this.fetchFn(...)`, making the
     // native fetch's receiver the instance → "Illegal invocation" in a browser.
     expect(calledAsMethodOfInstance).toBe(false)
+  })
+
+  it("loadBundle loads all wiki pages in 1 /api/vault/bundle request instead of N+1 /api/vault/file calls", async () => {
+    const server = new MemoryVaultStorage()
+    for (let i = 1; i <= 5; i++) {
+      await server.write(
+        `wiki/concepts/c${i}.md`,
+        serializeDocument(
+          {
+            type: "concept",
+            title: `Concept ${i}`,
+            created: "2026-09-01",
+            updated: "2026-09-01",
+            tags: [],
+            related: [],
+            sources: [],
+          },
+          `Body ${i}`,
+        ),
+      )
+    }
+    setServerVaultForTests(server)
+    const requests: string[] = []
+    const remote = new RemoteVaultStorage(routeFetch((p) => requests.push(p)), "http://local")
+
+    const bundle = await loadBundle(remote)
+    expect(bundle.pages.size).toBe(5)
+    expect(requests).toEqual(["/api/vault/bundle"])
+  })
+
+  it("readPrefix falls back to list + read if /api/vault/bundle returns 404", async () => {
+    const server = new MemoryVaultStorage()
+    await server.write("wiki/concepts/a.md", "# A")
+    setServerVaultForTests(server)
+
+    const legacyFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = new Request(String(input), init)
+      const { pathname } = new URL(req.url)
+      if (pathname === "/api/vault/list") return listRoute.GET(req)
+      if (pathname === "/api/vault/file") return fileRoute.GET(req)
+      return new Response("not found", { status: 404 })
+    }) as typeof fetch
+
+    const remote = new RemoteVaultStorage(legacyFetch, "http://local")
+    expect(await remote.readPrefix("wiki/", { ext: ".md" })).toEqual([
+      { path: "wiki/concepts/a.md", content: "# A" },
+    ])
   })
 })
 

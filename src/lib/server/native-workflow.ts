@@ -27,18 +27,68 @@ export async function startNativeWorkflow(ctx: WorkflowContext, skill: string, i
   const tool = await requireEnabledTool(ctx, nativeKey(skill))
   return startRun(ctx, { operationId: operation(input.operationId), tool: tool.ref, input, contextRefs: [], writeIntent: "outputs_only" })
 }
-export async function observeNativeResult(ctx: WorkflowContext, id: string, emit: (event: object) => void = () => {}) {
+export interface ObserveNativeOptions {
+  signal?: AbortSignal
+  /** Fixed poll interval in ms (overrides adaptive backoff when provided). */
+  pollMs?: number
+  /** Sleep implementation override for deterministic tests. */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
+}
+
+const DEFAULT_POLL_SCHEDULE_MS = [25, 75, 150] as const
+
+function abortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new DOMException("Native workflow observation aborted", "AbortError")
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise(resolve => setTimeout(resolve, ms))
+  if (signal.aborted) return Promise.reject(abortError(signal))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => { clearTimeout(timer); reject(abortError(signal)) }
+    const timer = setTimeout(() => { signal.removeEventListener("abort", onAbort); resolve() }, ms)
+    signal.addEventListener("abort", onAbort, { once: true })
+  })
+}
+
+export async function observeNativeResult(
+  ctx: WorkflowContext,
+  id: string,
+  emit: (event: object) => void = () => {},
+  options: ObserveNativeOptions = {},
+) {
+  const { signal, pollMs } = options
+  const sleep = options.sleep ?? sleepAbortable
   let cursor = 0
+  let idlePolls = 0
   for (;;) {
+    if (signal?.aborted) throw abortError(signal)
     const progress = await ctx.storage.read(nativePath(id, "progress"))
-    if (progress) { const events: object[] = JSON.parse(progress); for (const event of events.slice(cursor)) emit(event); cursor = events.length }
+    if (signal?.aborted) throw abortError(signal)
+    let emitted = false
+    if (progress) {
+      const events: object[] = JSON.parse(progress)
+      const unseen = events.slice(cursor)
+      if (unseen.length) {
+        emitted = true
+        for (const event of unseen) emit(event)
+        cursor = events.length
+      }
+    }
     const run = await observeRun(ctx, id), journal = await readWorkflowJournal(ctx, id)
+    if (signal?.aborted) throw abortError(signal)
     const result = await ctx.storage.read(nativePath(id, `result-${id}`))
+    if (signal?.aborted) throw abortError(signal)
     if (!["queued", "running"].includes(journal.status) && !leaseOwnerAlive(journal.lease)) {
       if (result && ["completed", "waiting_for_choice", "needs_attention"].includes(journal.status)) return JSON.parse(result)
       throw new NativeObservationError(run.status === "waiting_for_setup" ? "Connect the captured AI model in Settings before continuing." : run.status === "waiting_for_choice" ? "Enter a research question or complete the tool input to continue." : `The workflow is ${run.status}. Its saved work is retained.`)
     }
-    await new Promise(resolve => setTimeout(resolve, 15))
+    if (emitted) idlePolls = 0
+    const delayMs = pollMs !== undefined
+      ? Math.max(0, pollMs)
+      : DEFAULT_POLL_SCHEDULE_MS[Math.min(idlePolls, DEFAULT_POLL_SCHEDULE_MS.length - 1)]
+    idlePolls++
+    await sleep(delayMs, signal)
   }
 }
 /** Guard before committing streaming headers. Observer cancellation never cancels work. */
@@ -49,15 +99,30 @@ export function nativeSkillRoute(skill: string, transport: "json" | "ndjson", ma
       await requireEnabledTool(ctx, nativeKey(skill))
       const input = map(await request.json())
       const run = await startNativeWorkflow(ctx, skill, input)
-      if (transport === "json") return Response.json({ result: await observeNativeResult(ctx, run.id) }, { headers: { "x-scispark-workflow-id": run.id } })
+      if (transport === "json") return Response.json({ result: await observeNativeResult(ctx, run.id, () => {}, { signal: request.signal }) }, { headers: { "x-scispark-workflow-id": run.id } })
       let closed = false
+      const abort = new AbortController()
+      const onRequestAbort = () => { closed = true; abort.abort(request.signal.reason) }
+      if (request.signal.aborted) onRequestAbort()
+      else request.signal.addEventListener("abort", onRequestAbort, { once: true })
       return new Response(new ReadableStream({
         async start(controller) {
           const emit = (event: object) => { if (!closed) controller.enqueue(new TextEncoder().encode(JSON.stringify(event) + "\n")) }
-          try { emit({ type: "result", payload: await observeNativeResult(ctx, run.id, emit) }) }
-          catch (error) { emit({ type: "error", message: error instanceof Error ? error.message : "Workflow stopped" }) }
-          finally { if (!closed) controller.close(); closed = true }
-        }, cancel() { closed = true },
+          try {
+            const payload = await observeNativeResult(ctx, run.id, emit, { signal: abort.signal })
+            emit({ type: "result", payload })
+          } catch (error) {
+            if (!abort.signal.aborted) emit({ type: "error", message: error instanceof Error ? error.message : "Workflow stopped" })
+          } finally {
+            request.signal.removeEventListener("abort", onRequestAbort)
+            if (!closed) controller.close()
+            closed = true
+          }
+        },
+        cancel() {
+          closed = true
+          abort.abort()
+        },
       }), { headers: { "content-type": "application/x-ndjson", "cache-control": "no-cache, no-transform", "x-accel-buffering": "no", "x-scispark-workflow-id": run.id } })
     } catch (error) { return Response.json({ error: error instanceof ToolDisabledError || error instanceof NativeObservationError ? error.message : "The native workflow could not start." }, { status: error instanceof SyntaxError || error instanceof z.ZodError ? 400 : 409 }) }
   }
@@ -164,11 +229,15 @@ export async function continueNativeReview(ctx: WorkflowContext, id: string, ope
   await recoverWorkflowRuns([ctx])
 }
 
-async function observeReviewAdmission(ctx: WorkflowContext, id: string, reviewId: string, revision: number) {
+async function observeReviewAdmission(ctx: WorkflowContext, id: string, reviewId: string, revision: number, signal?: AbortSignal) {
+  let idlePolls = 0
   for (;;) {
+    if (signal?.aborted) throw abortError(signal)
     const review = await loadReview(ctx.storage, reviewId)
     if (review.revision !== revision || !["queued", "running"].includes((await observeRun(ctx, id)).status)) return review
-    await new Promise(resolve => setTimeout(resolve, 15))
+    const delayMs = DEFAULT_POLL_SCHEDULE_MS[Math.min(idlePolls, DEFAULT_POLL_SCHEDULE_MS.length - 1)]
+    idlePolls++
+    await sleepAbortable(delayMs, signal)
   }
 }
 export async function legacyReviewAction(ctx: WorkflowContext, reviewId: string, raw: unknown) {

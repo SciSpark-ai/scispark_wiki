@@ -306,4 +306,52 @@ describe("runConsolidation", () => {
     })
     expect(await consolidationDue(storage)).toBe(false)
   })
+
+  it("deterministically preserves the ## Recommendation settings JSON section even if the LLM drops or mutates it (C5)", async () => {
+    const storage = await seededStorage()
+    await logManyEvents(storage, CONSOLIDATION_MIN_EVENTS)
+    const before = await readUserModel(storage)
+    const baseWithoutSettings = before.profile!.split("## Recommendation settings")[0].trimEnd()
+    const settingsBlock =
+      '## Recommendation settings\n\n{"diversity":"focused","learnFromFeedback":false,"resetAt":"2026-07-10T12:00:00.000Z"}\n'
+    const profileWithSettings = `${baseWithoutSettings}\n\n${settingsBlock}`
+    await storage.write("profile.md", profileWithSettings)
+
+    // Case 1: LLM drops the section completely while adding a legitimate profile update.
+    const droppedProvider = new MockProvider([
+      structuredResult({
+        profile: `${baseWithoutSettings}\n\n## Goals\n\n- Updated durable goal: publish benchmark paper.\n`,
+        interests: before.interests!,
+        feedback: before.feedback!,
+      }),
+    ])
+    const applied = await runConsolidation(storage, {
+      force: true,
+      settings: settingsWithKeys(),
+      providerOverride: { fast: droppedProvider },
+      now: NOW,
+    })
+    expect(applied.status).toBe("applied")
+    const afterDropped = (await storage.read("profile.md"))!
+    expect(afterDropped).toContain("Updated durable goal: publish benchmark paper.")
+    expect(afterDropped).toContain('"learnFromFeedback":false')
+    expect(afterDropped).toContain('"resetAt":"2026-07-10T12:00:00.000Z"')
+
+    // Case 2: LLM ONLY mutates learnFromFeedback back to true and changes nothing else -> restored verbatim -> unchanged!
+    const mutatedOnlyProvider = new MockProvider([
+      structuredResult({
+        profile: afterDropped.replace('"learnFromFeedback":false', '"learnFromFeedback":true'),
+        interests: before.interests!,
+        feedback: before.feedback!,
+      }),
+    ])
+    const unchanged = await runConsolidation(storage, {
+      force: true,
+      settings: settingsWithKeys(),
+      providerOverride: { fast: mutatedOnlyProvider },
+      now: NOW,
+    })
+    expect(unchanged.status).toBe("unchanged")
+    expect(await storage.read("profile.md")).toBe(afterDropped)
+  })
 })

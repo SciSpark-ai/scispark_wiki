@@ -32,6 +32,7 @@ import { RelatedInWiki, resolveRelatedPages, type RelatedPageLink } from "@/comp
 import { requestCompanionCheck as reevaluateCompanion } from "@/components/companion/useCompanion"
 import { COMPANION_CLEARANCE } from "@/components/layout/companion-clearance"
 import { BackLink } from "@/components/ui/BackLink"
+import { Button } from "@/components/ui/Button"
 import { EmptyState } from "@/components/ui/EmptyState"
 import { LoadingState } from "@/components/ui/LoadingState"
 import { ProjectMembershipControl } from "@/components/projects/ProjectMembershipControl"
@@ -39,6 +40,7 @@ import { ProjectMembershipControl } from "@/components/projects/ProjectMembershi
 type LoadState =
   | { status: "loading" }
   | { status: "not-found" }
+  | { status: "error"; message: string }
   | {
       status: "ready"
       storage: VaultStorage
@@ -110,7 +112,10 @@ function PaperPageContent() {
   const slug = Array.isArray(rawKey) ? (rawKey[0] ?? "") : (rawKey ?? "")
 
   const [load, setLoad] = useState<LoadState>({ status: "loading" })
+  const [reloadTick, setReloadTick] = useState(0)
   const [digestState, setDigestState] = useState<DigestState>({ status: "idle" })
+  const [abstractOpen, setAbstractOpen] = useState(false)
+  const abstractInteractedRef = useRef(false)
   const [ingestState, setIngestState] = useState<IngestState>({ phase: "idle" })
   const [saveState, setSaveState] = useState<SaveState>({ status: "idle" })
   const [enrichState, setEnrichState] = useState<EnrichState>({ status: "idle" })
@@ -164,6 +169,7 @@ function PaperPageContent() {
       end: offsets.end,
       text: text.slice(offsets.start, offsets.end),
       rectTop: rect.top,
+      rectBottom: rect.bottom,
       rectLeft: rect.left,
     })
   }, [])
@@ -182,6 +188,7 @@ function PaperPageContent() {
     const controller = new AbortController()
     lifetime.current = controller
     startedHere.current = { digest: false, ingest: false }
+    abstractInteractedRef.current = false
     ;(async () => {
       if (!slug) {
         if (!cancelled) setLoad({ status: "not-found" })
@@ -189,6 +196,7 @@ function PaperPageContent() {
       }
       setLoad({ status: "loading" })
       setDigestState({ status: "idle" })
+      setAbstractOpen(false)
       setIngestState({ phase: "idle" })
       setSaveState({ status: "idle" })
       setEnrichState({ status: "idle" })
@@ -198,8 +206,17 @@ function PaperPageContent() {
       // PREVIOUS paper's content after switching papers.
       setSurfaceText("")
       window.getSelection()?.removeAllRanges()
-      const storage = await getOpenVault()
-      const next = await loadReadyState(storage, slug)
+      let storage: VaultStorage
+      let next: LoadState
+      try {
+        storage = await getOpenVault()
+        next = await loadReadyState(storage, slug)
+      } catch (err) {
+        if (!cancelled) {
+          setLoad({ status: "error", message: err instanceof Error ? err.message : String(err) })
+        }
+        return
+      }
       if (cancelled) return
       setLoad(next)
       if (next.status === "ready") {
@@ -227,10 +244,12 @@ function PaperPageContent() {
         // text or invoke a paid provider. Functional state updates prevent
         // a slow lookup from overwriting a generation the user started in
         // the meantime.
+        let hasCachedDigest = false
         try {
           const cachedDigest = await loadCachedDigestRemote(next.paper)
           if (cancelled) return
           if (cachedDigest !== null) {
+            hasCachedDigest = true
             setDigestState((current) =>
               current.status === "idle"
                 ? { status: "done", digest: cachedDigest, fromCache: true, source: cachedDigest.source }
@@ -245,6 +264,12 @@ function PaperPageContent() {
               ? { status: "error", message: `Saved digest could not be loaded: ${message}` }
               : current,
           )
+        }
+        // Wait for cached-digest status before auto-opening Original abstract so
+        // it never flashes open and slams shut mid-read when a cached digest
+        // resolves. If the user already interacted with it, preserve their state.
+        if (!cancelled && !abstractInteractedRef.current && !hasCachedDigest && next.pageState.state !== "ingested") {
+          setAbstractOpen(true)
         }
         if (!cancelled) void observeSkillJob(`digest:${slug}`, job => {
           if (cancelled || startedHere.current.digest) return
@@ -264,7 +289,7 @@ function PaperPageContent() {
       cancelled = true
       controller.abort()
     }
-  }, [slug])
+  }, [slug, reloadTick])
 
   async function handleGenerateDigest() {
     if (load.status !== "ready") return
@@ -406,6 +431,23 @@ function PaperPageContent() {
     )
   }
 
+  if (load.status === "error") {
+    return (
+      <div className="p-7">
+        <BackLink className="mb-6" />
+        <EmptyState
+          title="Could not load this paper"
+          hint={load.message}
+          action={
+            <Button onClick={() => setReloadTick((n) => n + 1)}>
+              Retry
+            </Button>
+          }
+        />
+      </div>
+    )
+  }
+
   if (load.status === "not-found") {
     return (
       <div className="p-7">
@@ -507,11 +549,24 @@ function PaperPageContent() {
                     </div>
                   )}
 
-                  {load.pageState.state === "ingested" && page && <PaperSynthesis bundle={load.bundle} page={page} />}
+                  {load.pageState.state === "ingested" && page && (
+                    <PaperSynthesis bundle={load.bundle} page={page} hideDigest={digestState.status === "done"} />
+                  )}
 
                   {load.paper.abstract && (
-                    <details className={paperStyles.abstract} open={digestState.status !== "done" && load.pageState.state !== "ingested"}>
-                      <summary>Original abstract</summary>
+                    <details
+                      className={paperStyles.abstract}
+                      open={abstractOpen}
+                      onToggle={(event) => setAbstractOpen(event.currentTarget.open)}
+                    >
+                      <summary
+                        onClick={() => { abstractInteractedRef.current = true }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") abstractInteractedRef.current = true
+                        }}
+                      >
+                        Original abstract
+                      </summary>
                       <p className={`${paperStyles.prose} mt-4`}>{load.paper.abstract}</p>
                     </details>
                   )}

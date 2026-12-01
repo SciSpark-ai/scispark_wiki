@@ -18,12 +18,13 @@ const EDGE_MAX_WIDTH = 5
 const VIEW_WIDTH = 900
 const VIEW_HEIGHT = 560
 
-const NODE_COLOR = "#f97316" // orange (brand)
-const NODE_DIM_COLOR = "#e8d3c0" // border-warm — muted, not hidden
-const EDGE_COLOR = "rgba(43, 24, 10, 0.25)" // espresso @ 25%
-const EDGE_HIGHLIGHT_COLOR = "#2b180a" // espresso, solid
+const NODE_COLOR = "var(--accent)" // orange (brand)
+const NODE_DIM_COLOR = "var(--border)" // muted, theme-aware
+const EDGE_COLOR = "var(--text-muted)"
+const EDGE_DEFAULT_OPACITY = 0.45
+const EDGE_HIGHLIGHT_COLOR = "var(--text-primary)"
 const EDGE_DIM_OPACITY = 0.08
-const SELECTED_RING_COLOR = "var(--color-orange)"
+const SELECTED_RING_COLOR = "var(--text-primary)"
 const SELECTED_RADIUS_BOOST = 1.3
 
 interface SimNode extends SimulationNodeDatum {
@@ -208,7 +209,13 @@ export default function AuthorNetworkView({ network, selectedId = null, onSelect
         )}
       </div>
       <div className="border border-border-warm rounded-card bg-light-surface overflow-x-auto">
-        <svg width={VIEW_WIDTH} height={VIEW_HEIGHT} role="img" aria-label="Author collaboration network">
+        <svg
+          width={VIEW_WIDTH}
+          height={VIEW_HEIGHT}
+          role="img"
+          aria-label="Author collaboration network"
+          onClick={() => onSelect?.(null)}
+        >
           {links.map((link, i) => {
             const source = typeof link.source === "object" ? link.source : undefined
             const target = typeof link.target === "object" ? link.target : undefined
@@ -224,7 +231,7 @@ export default function AuthorNetworkView({ network, selectedId = null, onSelect
                 y2={target.y}
                 stroke={highlighted ? EDGE_HIGHLIGHT_COLOR : EDGE_COLOR}
                 strokeWidth={link.width}
-                opacity={hovered && !highlighted ? EDGE_DIM_OPACITY : 1}
+                opacity={hovered ? (highlighted ? 1 : EDGE_DIM_OPACITY) : EDGE_DEFAULT_OPACITY}
               >
                 <title>{`${source.name} & ${target.name} — ${link.papers} shared paper${link.papers === 1 ? "" : "s"}`}</title>
               </line>
@@ -241,13 +248,16 @@ export default function AuthorNetworkView({ network, selectedId = null, onSelect
                   r={isSelected ? node.radius * SELECTED_RADIUS_BOOST : node.radius}
                   fill={hovered && nodeOpacity(node.id) < 1 ? NODE_DIM_COLOR : NODE_COLOR}
                   stroke={isSelected ? SELECTED_RING_COLOR : "none"}
-                  strokeWidth={isSelected ? 2 : 0}
+                  strokeWidth={isSelected ? 2.5 : 0}
                   data-selected={isSelected ? "true" : undefined}
                   opacity={nodeOpacity(node.id)}
                   className={hasPage ? "cursor-pointer" : "cursor-default"}
                   onMouseEnter={() => setHovered(node.id)}
                   onMouseLeave={() => setHovered(null)}
-                  onClick={() => selectNode(node)}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    selectNode(node)
+                  }}
                 >
                   <title>
                     {`${node.name} — ${node.paperCount} paper${node.paperCount === 1 ? "" : "s"}`}

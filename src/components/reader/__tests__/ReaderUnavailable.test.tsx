@@ -37,7 +37,11 @@ describe("ReaderView unavailable state", () => {
     expect(returnLink?.getAttribute("href")).toBe("/paper/10-21203-rs-3-rs-10788928-v1")
     expect(host.textContent).toContain("Full text is not available inside SciSpark")
     expect(host.textContent).not.toContain("paywalled or no open-access HTML")
-    expect(host.querySelector("main")?.className).toContain("items-center")
-    expect(host.querySelector("main")?.className).toContain("justify-center")
+    // Must not nest a second <main> inside AppShell's <main>.
+    expect(host.querySelector("main")).toBeNull()
+    const container = host.firstElementChild
+    expect(container?.className).toContain("items-center")
+    expect(container?.className).toContain("justify-center")
+    expect(host.querySelector('section[aria-labelledby="reader-unavailable-title"]')).not.toBeNull()
   })
 })

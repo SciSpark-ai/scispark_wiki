@@ -1,4 +1,4 @@
-import { resolve } from "node:path"
+import { resolve, sep } from "node:path"
 import { isGenericVaultSymlinkPath, isPrivateWorkflowPath } from "@/lib/server/workflow-private-paths"
 import { getServerVault } from "@/lib/server/vault"
 import { isSafeVaultRelativePath } from "@/lib/vault/safe-path"
@@ -42,7 +42,14 @@ import { isSafeVaultRelativePath } from "@/lib/vault/safe-path"
  */
 const SENTINEL_ROOT = resolve("/__vault_root__")
 const PROTECTED_ABS = resolve(SENTINEL_ROOT, ".scispark/settings.json").toLowerCase()
-const CHANGESETS_ABS = resolve(SENTINEL_ROOT, ".scispark/changesets").toLowerCase()
+const PROTECTED_MUTATION_ROOTS = [
+  ".scispark/changesets",
+  ".scispark/reviews",
+  ".scispark/locks",
+].map((p) => resolve(SENTINEL_ROOT, p).toLowerCase())
+const PROTECTED_MUTATION_FILES = [
+  ".scispark/usage/review-attempts.json",
+].map((p) => resolve(SENTINEL_ROOT, p).toLowerCase())
 
 function isProtectedPath(path: string): boolean {
   return resolve(SENTINEL_ROOT, path).toLowerCase() === PROTECTED_ABS
@@ -50,9 +57,11 @@ function isProtectedPath(path: string): boolean {
 
 function isChangesetAuditPath(path: string): boolean {
   const resolved = resolve(SENTINEL_ROOT, path).toLowerCase()
-  return resolved === CHANGESETS_ABS || resolved.startsWith(`${CHANGESETS_ABS}/`)
-    || [".scispark/reviews", ".scispark/locks"].some((p) => resolved === resolve(SENTINEL_ROOT, p).toLowerCase() || resolved.startsWith(`${resolve(SENTINEL_ROOT, p).toLowerCase()}/`))
-    || resolved === resolve(SENTINEL_ROOT, ".scispark/usage/review-attempts.json").toLowerCase()
+  return (
+    PROTECTED_MUTATION_ROOTS.some(
+      (root) => resolved === root || resolved.startsWith(root + sep),
+    ) || PROTECTED_MUTATION_FILES.includes(resolved)
+  )
 }
 
 function requirePath(req: Request): string | null {

@@ -71,4 +71,27 @@ describe("FirstRunSetup", () => {
     act(() => root.unmount())
     host.remove()
   })
+
+  it("shows Step 2 (Continue to Meet Sparky -> /onboarding) when AI is connected but onboarding is not complete", async () => {
+    isOnboardedMock.mockResolvedValue(false)
+    loadSettingsMock.mockResolvedValue({
+      keys: { openai: { present: true } },
+      tierModels: { strong: { provider: "openai", model: "gpt-4o" } },
+    })
+
+    const { host, root } = mount()
+    await act(async () => root.render(<FirstRunSetup />))
+
+    expect(host.textContent).toContain("Your AI is connected.")
+    const link = host.querySelector('a[href="/onboarding"]')
+    expect(link?.textContent).toContain("Continue to Meet Sparky")
+    expect(host.textContent).not.toContain("Complete AI connection")
+
+    const switchProvider = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes("Change AI provider"))!
+    act(() => switchProvider.click())
+    expect(host.textContent).toContain("Complete AI connection")
+
+    act(() => root.unmount())
+    host.remove()
+  })
 })

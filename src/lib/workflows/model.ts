@@ -20,8 +20,9 @@ export function modelEndpoint(selection: RunModel["tierModels"][Tier]): string {
  * pricing verification. Never apply a canonical quote to a proxy or alias. */
 export function captureCatalogPrice(selection: RunModel["tierModels"][Tier]): ScopedPrice | undefined {
   const providerModels: Record<string, string[]> = {
-    anthropic: ["claude-opus-4-8", "claude-sonnet-5", "claude-haiku-4-5"],
-    openai: ["gpt-5.6-sol", "gpt-5.4-mini"], google: ["gemini-3.1-pro-preview", "gemini-3.5-flash"],
+    anthropic: ["claude-opus-4-8", "claude-sonnet-5", "claude-sonnet-4-5", "claude-haiku-4-5", "claude-3-5-haiku", "claude-3.5-haiku"],
+    openai: ["gpt-5.6-sol", "gpt-5.4-mini", "gpt-4o", "gpt-4o-mini"],
+    google: ["gemini-3.1-pro-preview", "gemini-3.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
   }
   const canonical = modelEndpoint({ provider: selection.provider, model: selection.model })
   if (modelEndpoint(selection).replace(/\/+$/, "") !== canonical || !providerModels[selection.provider]?.includes(selection.model)) return undefined

@@ -270,7 +270,7 @@ describe("TrendingPage — ready board (SP4 Task 9)", () => {
 })
 
 describe("TrendingPage — empty state (SP4 Task 9)", () => {
-  it("points at Trending settings when neither topics nor interests exist", async () => {
+  it("opens the Trending settings modal from the empty state instead of linking to /settings", async () => {
     loadTrendingSettingsRemoteMock.mockResolvedValue(trendingSettings({ fields: [], anchors: [] }))
     readUserModelMock.mockResolvedValue({ profile: null, interests: null, feedback: null })
     loadBoardMock.mockResolvedValue(null)
@@ -278,7 +278,9 @@ describe("TrendingPage — empty state (SP4 Task 9)", () => {
     const { container, cleanup } = await renderPage()
 
     expect(container.textContent).toContain("Choose your Trending topics")
-    expect(container.querySelector("a")?.getAttribute("href")).toBe("/settings?section=trending")
+    expect(container.querySelector('a[href="/settings?section=trending"]')).toBeNull()
+    clickByText(container, "Choose topics →")
+    expect(openSettingsModalMock).toHaveBeenCalledWith("trending")
 
     cleanup()
   })
@@ -409,6 +411,150 @@ describe("TrendingPage — reconnecting to background work", () => {
     expect(container.textContent).toContain("Sparse Attention")
     expect(container.textContent).toContain("Could not reconnect")
     expect(refreshTrendingDashboardMock).not.toHaveBeenCalled()
+    cleanup()
+  })
+
+  it("ignores a stale failed job when scopeStale is true and refreshes for the new fields", async () => {
+    const oldBoard = board({ anchors: [{ id: "https://openalex.org/fields/17", label: "Computer Science" }] })
+    const newBoard = board({ anchors: [{ id: "https://openalex.org/fields/28", label: "Neuroscience" }] })
+    loadBoardMock.mockResolvedValue(oldBoard)
+    anchorsMatchBoardMock.mockReturnValue(false)
+    loadTrendingSettingsRemoteMock.mockResolvedValue(
+      trendingSettings({
+        anchors: [{ id: "https://openalex.org/fields/28", label: "Neuroscience" }],
+        anchorsOverridden: true,
+      }),
+    )
+    observeSkillJobMock.mockImplementation(async (_key, update) => {
+      update({ status: "failed", error: "Old failure from previous scope", updatedAt: "2026-10-04" })
+    })
+    refreshTrendingDashboardMock.mockResolvedValue(newBoard)
+
+    const { container, cleanup } = await renderPage()
+
+    expect(refreshTrendingDashboardMock).toHaveBeenCalledTimes(1)
+    expect(container.textContent).toContain("Neuroscience")
+    expect(container.textContent).not.toContain("Old failure from previous scope")
+    cleanup()
+  })
+})
+
+describe("TrendingPage — auto-selected badge & live settings updates", () => {
+  it("shows an Auto-selected from your profile badge with Change fields button when anchorsOverridden is false, and hides it when overridden", async () => {
+    loadBoardMock.mockResolvedValue(board())
+    loadTrendingSettingsRemoteMock.mockResolvedValue(trendingSettings({ anchorsOverridden: false }))
+
+    const first = await renderPage()
+    expect(first.container.textContent).toContain("Auto-selected from your profile")
+    clickByText(first.container, "Change fields")
+    expect(openSettingsModalMock).toHaveBeenCalledWith("trending")
+    first.cleanup()
+
+    openSettingsModalMock.mockClear()
+    loadTrendingSettingsRemoteMock.mockResolvedValue(trendingSettings({ anchorsOverridden: true }))
+    const second = await renderPage()
+    expect(second.container.textContent).not.toContain("Auto-selected from your profile")
+    second.cleanup()
+  })
+
+  it("reacts immediately to scispark-trending-settings-changed by clearing stale fields and refreshing", async () => {
+    const csBoard = board({ anchors: [{ id: "https://openalex.org/fields/17", label: "Computer Science" }] })
+    const neuroBoard = board({
+      anchors: [{ id: "https://openalex.org/fields/28", label: "Neuroscience" }],
+      overview: { ...board().overview, totalRecent: 777 },
+    })
+    loadBoardMock.mockResolvedValue(csBoard)
+    loadTrendingSettingsRemoteMock.mockResolvedValue(
+      trendingSettings({
+        anchors: [{ id: "https://openalex.org/fields/17", label: "Computer Science" }],
+        anchorsOverridden: false,
+      }),
+    )
+    anchorsMatchBoardMock.mockReturnValue(true)
+
+    const { container, cleanup } = await renderPage()
+    expect(container.textContent).toContain("Auto-selected from your profile")
+    expect(refreshTrendingDashboardMock).not.toHaveBeenCalled()
+
+    // User saves Neuroscience in Settings modal -> dispatches custom event.
+    const nextSettings = trendingSettings({
+      anchors: [{ id: "https://openalex.org/fields/28", label: "Neuroscience" }],
+      anchorsOverridden: true,
+    })
+    anchorsMatchBoardMock.mockReturnValue(false)
+    refreshTrendingDashboardMock.mockResolvedValue(neuroBoard)
+
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("scispark-trending-settings-changed", { detail: nextSettings }))
+      await new Promise((r) => setTimeout(r, 0))
+    })
+
+    expect(refreshTrendingDashboardMock).toHaveBeenCalledTimes(1)
+    expect(container.textContent).toContain("Neuroscience")
+    expect(container.textContent).toContain("777")
+    expect(container.textContent).not.toContain("Auto-selected from your profile")
+    cleanup()
+  })
+
+  it("queues a new refresh and ignores stale completion when settings change while a refresh is already in flight", async () => {
+    const csBoard = board({
+      anchors: [{ id: "https://openalex.org/fields/17", label: "Computer Science" }],
+      overview: { ...board().overview, totalRecent: 111 },
+    })
+    const neuroBoard = board({
+      anchors: [{ id: "https://openalex.org/fields/28", label: "Neuroscience" }],
+      overview: { ...board().overview, totalRecent: 888 },
+    })
+    let resolveFirst!: (value: TrendingBoard) => void
+    let resolveSecond!: (value: TrendingBoard) => void
+    refreshTrendingDashboardMock
+      .mockImplementationOnce(() => new Promise<TrendingBoard>((resolve) => { resolveFirst = resolve }))
+      .mockImplementationOnce(() => new Promise<TrendingBoard>((resolve) => { resolveSecond = resolve }))
+
+    loadBoardMock.mockResolvedValue(null)
+    loadTrendingSettingsRemoteMock.mockResolvedValue(
+      trendingSettings({
+        anchors: [{ id: "https://openalex.org/fields/17", label: "Computer Science" }],
+        anchorsOverridden: false,
+      }),
+    )
+
+    const { container, cleanup } = await renderPage()
+    // First refresh is now in flight.
+    expect(refreshTrendingDashboardMock).toHaveBeenCalledTimes(1)
+
+    // User saves Neuroscience while the first refresh is still running.
+    const nextSettings = trendingSettings({
+      fields: [{ slug: "neuroscience", label: "Neuroscience" }],
+      anchors: [{ id: "https://openalex.org/fields/28", label: "Neuroscience" }],
+      anchorsOverridden: true,
+    })
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("scispark-trending-settings-changed", { detail: nextSettings }))
+      await new Promise((r) => setTimeout(r, 0))
+    })
+
+    // First (stale) refresh resolves — must NOT render Computer Science / 111,
+    // and must immediately start the queued refresh for Neuroscience.
+    await act(async () => {
+      resolveFirst(csBoard)
+      await new Promise((r) => setTimeout(r, 0))
+    })
+    expect(container.textContent).not.toContain("111")
+    expect(refreshTrendingDashboardMock).toHaveBeenCalledTimes(2)
+    expect(refreshTrendingDashboardMock).toHaveBeenLastCalledWith(
+      [{ slug: "neuroscience", label: "Neuroscience" }],
+      expect.any(Function),
+    )
+
+    // Queued second refresh completes and renders Neuroscience / 888.
+    await act(async () => {
+      resolveSecond(neuroBoard)
+      await new Promise((r) => setTimeout(r, 0))
+    })
+    expect(container.textContent).toContain("Neuroscience")
+    expect(container.textContent).toContain("888")
+    expect(container.textContent).not.toContain("111")
     cleanup()
   })
 })

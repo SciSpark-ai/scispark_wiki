@@ -604,7 +604,7 @@ describe("askChat — degradation ladder", () => {
     expect(session?.messages).toHaveLength(2)
   })
 
-  it("answers an empty vault without calling the LLM at all", async () => {
+  it("answers an empty vault without calling the LLM at all and marks it as an empty-kb systemNotice", async () => {
     const storage = new MemoryVaultStorage()
     const { fastProvider, strongProvider, override } = providers([], [])
 
@@ -617,12 +617,35 @@ describe("askChat — degradation ladder", () => {
 
     expect(fastProvider.calls).toHaveLength(0)
     expect(strongProvider.calls).toHaveLength(0)
-    expect(result.message.content).toContain("/papers")
+    expect(result.message.content).not.toContain("/papers")
+    expect(result.message.content).toMatch(/Find papers/i)
+    expect(result.message.content).toMatch(/Home Feed/i)
+    expect(result.message.systemNotice).toBe(true)
+    expect(result.message.noticeKind).toBe("empty-kb")
     expect(result.message.citedPageIds).toEqual([])
 
     const session = await loadSession(storage, result.sessionId)
     expect(session?.messages).toHaveLength(2)
-    expect(session?.messages[1].content).toContain("/papers")
+    expect(session?.messages[1].systemNotice).toBe(true)
+    expect(session?.messages[1].noticeKind).toBe("empty-kb")
+  })
+
+  it("marks an empty project notice with systemNotice and empty-project noticeKind", async () => {
+    const storage = new MemoryVaultStorage()
+    await writeProject(storage)
+    const { fastProvider, strongProvider, override } = providers([], [])
+
+    const result = await askChat(storage, {
+      input: { sessionId: null, question: "Summarize project findings", readSourcesOnly: false, projectId: "auditory-biomarkers" },
+      settings: SETTINGS,
+      providerOverride: override,
+      now: NOW,
+    })
+
+    expect(fastProvider.calls).toHaveLength(0)
+    expect(strongProvider.calls).toHaveLength(0)
+    expect(result.message.systemNotice).toBe(true)
+    expect(result.message.noticeKind).toBe("empty-project")
   })
 
   it("says pages failed to load — never 'empty' — when every page failed to parse", async () => {
@@ -663,7 +686,10 @@ describe("askChat — degradation ladder", () => {
 
     expect(fastProvider.calls).toHaveLength(0)
     expect(strongProvider.calls).toHaveLength(0)
-    expect(result.message.content).toContain("/papers")
+    expect(result.message.content).not.toContain("/papers")
+    expect(result.message.content).toMatch(/Find papers/i)
+    expect(result.message.systemNotice).toBe(true)
+    expect(result.message.noticeKind).toBe("empty-kb")
     expect(result.message.readSourcesOnly).toBe(true)
   })
 })

@@ -88,7 +88,7 @@ describe("Search in the unified conversation workspace", () => {
     sessionStorage.setItem("scispark:chat-draft:new:options", JSON.stringify({mode:"search",readSourcesOnly:false,sources:["openalex"]}))
     const {host}=await mount()
     act(()=>button(host,name).click())
-    expect(host.querySelector("summary")?.textContent).toBe("Search scope")
+    expect(host.querySelector('summary[aria-label="Chat options"]')).toBeTruthy()
     const selected=host.querySelector<HTMLInputElement>('input[type="checkbox"]:checked')!
     expect(selected?.parentElement?.textContent).toBe("OpenAlex")
     enter(host.querySelector("textarea")!,"Find language papers")
@@ -136,7 +136,7 @@ describe("Search in the unified conversation workspace", () => {
     const { host } = await mount()
     expect(host.textContent).toContain("What would you like to explore?")
     expect(button(host, "Find papers").getAttribute("aria-pressed")).toBe("true")
-    act(() => (host.querySelector("summary") ?? button(host, "Search scope")).click())
+    act(() => host.querySelector<HTMLElement>('summary[aria-label="Chat options"]')!.click())
     expect(host.textContent).toContain("Semantic Scholar")
     expect(host.textContent).toContain("PubMed")
   })
@@ -214,7 +214,7 @@ describe("Search in the unified conversation workspace", () => {
   it("starts with saved sources and does not offer disabled indexes", async () => {
     vi.mocked(fetch).mockResolvedValue(Response.json({ enabledSources: ["pubmed", "openalex"] }))
     const { host } = await mount()
-    act(() => (host.querySelector("summary") ?? button(host, "Search scope")).click())
+    act(() => host.querySelector<HTMLElement>('summary[aria-label="Chat options"]')!.click())
     expect(host.textContent).toContain("PubMed")
     expect(host.textContent).not.toContain("Semantic Scholar")
     expect(host.textContent).not.toContain("arXiv")
@@ -223,7 +223,7 @@ describe("Search in the unified conversation workspace", () => {
     const { host } = await mount(<ChatWorkspace sessionId={SESSION.id} initialMode="search" />)
     const textarea = host.querySelector("textarea")!
     enter(textarea, "attention decoding in adults")
-    act(() => (host.querySelector("summary") ?? button(host, "Search scope")).click())
+    act(() => host.querySelector<HTMLElement>('summary[aria-label="Chat options"]')!.click())
     act(() => button(host, "Manage sources").click())
     expect(useUIStore.getState().settingsModalSection).toBe("sources")
     expect(mocks.router.push).not.toHaveBeenCalled()

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest"
-import { countOpenAlexWorks, searchOpenAlex, searchTopCitedWorks } from "../openalex"
+import { breakoutAnomalyReason, countOpenAlexWorks, isNonResearchBreakoutType, searchOpenAlex, searchTopCitedWorks } from "../openalex"
 import { PaperSourceError } from "../types"
 import fixture from "./fixtures/openalex-works.json"
 
@@ -614,7 +614,7 @@ describe("searchTopCitedWorks (entity-scoped, citation-ranked works)", () => {
     // and Learning Programming") matches papers with no connection to it.
     expect(url.searchParams.has("search")).toBe(false)
     expect(url.searchParams.get("filter")).toBe(
-      "is_paratext:false,primary_topic.id:T10533,from_publication_date:2026-07-06,to_publication_date:2026-07-19",
+      "is_paratext:false,is_retracted:false,primary_topic.id:T10533,from_publication_date:2026-07-06,to_publication_date:2026-07-19",
     )
     expect(url.searchParams.get("sort")).toBe("cited_by_count:desc")
     expect(url.searchParams.get("per_page")).toBe("3")
@@ -660,5 +660,265 @@ describe("searchTopCitedWorks (entity-scoped, citation-ranked works)", () => {
     }) as unknown as typeof fetch
     await searchTopCitedWorks({ topicId: "T1", fromDate: "a", toDate: "b" }, { fetchFn, sleep: noSleep })
     expect(calls).toBe(2)
+  })
+
+  it("excludes non-research types and misdated historical citation anomalies when excludeAnomalousCitations is true", async () => {
+    const { seen, fetchFn } = capture({
+      results: [
+        // Misdated classic paper claiming 2026 publication with thousands of historical citations
+        {
+          id: "https://openalex.org/W_CLASSIC",
+          display_name: "Classic 1998 Algorithm (Re-indexed)",
+          type: "article",
+          is_retracted: false,
+          publication_year: 2026,
+          publication_date: "2026-05-01",
+          cited_by_count: 4200,
+          counts_by_year: [
+            { year: 2026, cited_by_count: 350 },
+            { year: 2025, cited_by_count: 600 },
+            { year: 2024, cited_by_count: 700 },
+          ],
+        },
+        // Re-indexed work with massive unattributed pre-2012 historical citations
+        {
+          id: "https://openalex.org/W_UNATTRIBUTED",
+          display_name: "Old Textbook Re-indexed Without Prior Breakdown",
+          type: "article",
+          is_retracted: false,
+          publication_year: 2026,
+          publication_date: "2026-05-10",
+          cited_by_count: 1200,
+          counts_by_year: [{ year: 2026, cited_by_count: 80 }],
+        },
+        // Book / dataset / retracted / predating year
+        {
+          id: "https://openalex.org/W_BOOK",
+          display_name: "Handbook of Everything",
+          type: "book",
+          publication_year: 2026,
+          publication_date: "2026-05-15",
+          cited_by_count: 500,
+          counts_by_year: [{ year: 2026, cited_by_count: 500 }],
+        },
+        {
+          id: "https://openalex.org/W_DATASET",
+          display_name: "Annual Benchmark Dataset",
+          type: "dataset",
+          publication_year: 2026,
+          publication_date: "2026-05-15",
+          cited_by_count: 300,
+          counts_by_year: [{ year: 2026, cited_by_count: 300 }],
+        },
+        {
+          id: "https://openalex.org/W_RETRACTED",
+          display_name: "Retracted Finding",
+          type: "article",
+          is_retracted: true,
+          publication_year: 2026,
+          publication_date: "2026-05-15",
+          cited_by_count: 200,
+          counts_by_year: [{ year: 2026, cited_by_count: 200 }],
+        },
+        {
+          id: "https://openalex.org/W_OLD_YEAR",
+          display_name: "Mismatched Year Work",
+          type: "article",
+          publication_year: 2020,
+          publication_date: "2026-05-15",
+          cited_by_count: 150,
+          counts_by_year: [{ year: 2026, cited_by_count: 150 }],
+        },
+        // Genuine recent highly-cited paper (tolerates 1 early preprint citation in 2025 <= 10%)
+        {
+          id: "https://openalex.org/W_CLEAN_1",
+          display_name: "Genuine 2026 Breakthrough Paper",
+          type: "article",
+          is_retracted: false,
+          publication_year: 2026,
+          publication_date: "2026-05-02",
+          cited_by_count: 42,
+          counts_by_year: [
+            { year: 2026, cited_by_count: 41 },
+            { year: 2025, cited_by_count: 1 },
+          ],
+        },
+        // Genuine recent preprint
+        {
+          id: "https://openalex.org/W_CLEAN_2",
+          display_name: "Recent Preprint With Clean Citations",
+          type: "preprint",
+          is_retracted: false,
+          publication_year: 2026,
+          publication_date: "2026-06-01",
+          cited_by_count: 18,
+          counts_by_year: [{ year: 2026, cited_by_count: 18 }],
+        },
+      ],
+    })
+
+    const records = await searchTopCitedWorks(
+      {
+        fieldId: "https://openalex.org/fields/17",
+        fromDate: "2026-04-13",
+        toDate: "2026-07-12",
+        limit: 25,
+        excludeAnomalousCitations: true,
+      },
+      { fetchFn },
+    )
+
+    const filter = new URL(seen.url).searchParams.get("filter") ?? ""
+    expect(filter).toContain("is_paratext:false")
+    expect(filter).toContain("is_retracted:false")
+    expect(filter).toContain("type:!book")
+    expect(filter).toContain("type:!book-chapter")
+    expect(filter).toContain("type:!reference-entry")
+    expect(filter).toContain("type:!dataset")
+    expect(filter).toContain("type:!erratum")
+    expect(filter).toContain("type:!editorial")
+    expect(filter).toContain("type:!paratext")
+    expect(filter).toContain("type:!letter")
+    expect(filter).toContain("type:!peer-review")
+
+    expect(records.map((r) => r.ids.openalex)).toEqual(["W_CLEAN_1", "W_CLEAN_2"])
+  })
+})
+
+describe("breakoutAnomalyReason & isNonResearchBreakoutType", () => {
+  const baseMapped = {
+    ids: { openalex: "W1" },
+    title: "Valid Research Paper",
+    authors: [],
+    fields: [],
+    source: "openalex" as const,
+    year: 2026,
+    date: "2026-05-01",
+    citationCount: 25,
+    publicationTypes: ["article"],
+  }
+  const win = { fromDate: "2026-04-13", toDate: "2026-07-12" }
+
+  it("rejects non-research breakout types (book, book-chapter, reference-entry, dataset, libguides, erratum)", () => {
+    for (const type of ["book", "book-chapter", "reference-entry", "dataset", "libguides", "erratum", "editorial", "letter", "peer-review"]) {
+      expect(isNonResearchBreakoutType([type])).toBe(true)
+      expect(breakoutAnomalyReason({ type, publication_year: 2026, cited_by_count: 25 }, { ...baseMapped, publicationTypes: [type] }, win)).not.toBeNull()
+    }
+    for (const type of ["article", "preprint", "review", "conference-paper", "dissertation"]) {
+      expect(isNonResearchBreakoutType([type])).toBe(false)
+    }
+  })
+
+  it("rejects works with > 2 citations or > 10% of citations strictly before publication_year", () => {
+    // 3 prior citations out of 100 (3% <= 10%, but > 2 citations)
+    expect(
+      breakoutAnomalyReason(
+        {
+          type: "article",
+          publication_year: 2026,
+          cited_by_count: 100,
+          counts_by_year: [
+            { year: 2026, cited_by_count: 97 },
+            { year: 2025, cited_by_count: 3 },
+          ],
+        },
+        { ...baseMapped, citationCount: 100 },
+        win,
+      ),
+    ).not.toBeNull()
+
+    // 2 prior citations out of 10 (20% > 10%)
+    expect(
+      breakoutAnomalyReason(
+        {
+          type: "article",
+          publication_year: 2026,
+          cited_by_count: 10,
+          counts_by_year: [
+            { year: 2026, cited_by_count: 8 },
+            { year: 2025, cited_by_count: 2 },
+          ],
+        },
+        { ...baseMapped, citationCount: 10 },
+        win,
+      ),
+    ).not.toBeNull()
+  })
+
+  it("allows legitimate cross-year windows and small counts_by_year indexing lag", () => {
+    // Cross-year window (Nov 2025 - Feb 2026): a Dec 2025 paper passes
+    expect(
+      breakoutAnomalyReason(
+        {
+          type: "article",
+          publication_year: 2025,
+          publication_date: "2025-12-10",
+          cited_by_count: 20,
+          counts_by_year: [
+            { year: 2026, cited_by_count: 15 },
+            { year: 2025, cited_by_count: 5 },
+          ],
+        },
+        { ...baseMapped, year: 2025, date: "2025-12-10", citationCount: 20 },
+        { fromDate: "2025-11-15", toDate: "2026-02-13" },
+      ),
+    ).toBeNull()
+
+    // Brand-new paper with 4 citations whose counts_by_year is slightly behind
+    expect(
+      breakoutAnomalyReason(
+        {
+          type: "article",
+          publication_year: 2026,
+          cited_by_count: 4,
+          counts_by_year: [{ year: 2026, cited_by_count: 2 }],
+        },
+        { ...baseMapped, citationCount: 4 },
+        win,
+      ),
+    ).toBeNull()
+  })
+
+  it("maps OpenAlex primary_location.source quality metadata onto sourceQuality and omits it when absent", async () => {
+    const fetchFn: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          results: [
+            {
+              id: "https://openalex.org/W_QUALITY",
+              display_name: "Core Journal Study",
+              publication_year: 2026,
+              primary_location: {
+                source: {
+                  display_name: "Nature Neuroscience",
+                  is_core: true,
+                  is_in_doaj: false,
+                  type: "journal",
+                  summary_stats: { "2yr_mean_citedness": 18.4, h_index: 390 },
+                },
+              },
+            },
+            {
+              id: "https://openalex.org/W_PLAIN",
+              display_name: "Plain Source Study",
+              publication_year: 2026,
+              primary_location: {
+                source: { display_name: "Minimal Venue" },
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      )
+
+    const records = await searchOpenAlex({ query: "neuroscience" }, { fetchFn })
+    expect(records[0].sourceQuality).toEqual({
+      isCore: true,
+      twoYrMeanCitedness: 18.4,
+      hIndex: 390,
+      isInDoaj: false,
+      sourceType: "journal",
+    })
+    expect(records[1].sourceQuality).toBeUndefined()
   })
 })

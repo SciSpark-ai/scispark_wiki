@@ -4,6 +4,7 @@ import {
 } from "../types"
 import { readSseData } from "../sse"
 import { parseJsonLoosely } from "../json"
+import { sanitizeJsonSchema } from "./schema-sanitize"
 
 const BASE_URL = "https://api.anthropic.com"
 const API_VERSION = "2023-06-01"
@@ -24,21 +25,31 @@ export class AnthropicProvider implements LLMProvider {
   constructor(private apiKey: string, private fetchFn: typeof fetch = fetch, private timeoutMs = TIMEOUT_MS) {}
 
   async complete(model: string, req: LLMRequest): Promise<LLMResult> {
-    const system = req.messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n")
-    const messages = req.messages
+    if (req.signal?.aborted) throw new LLMError("AI request cancelled.")
+    const systemParts = req.messages.filter((m) => m.role === "system").map((m) => m.content)
+    const nonSystem = req.messages
       .filter((m) => m.role !== "system")
       .map((m) => ({ role: m.role as "user" | "assistant", content: m.content }))
+    const firstUser = nonSystem.findIndex((m) => m.role === "user")
+    if (firstUser > 0) {
+      for (const prior of nonSystem.slice(0, firstUser)) {
+        systemParts.push(`Prior assistant message: ${prior.content}`)
+      }
+    }
+    const messages = firstUser > 0 ? nonSystem.slice(firstUser) : nonSystem
+    const system = systemParts.join("\n\n")
     const body = {
       model,
       max_tokens: req.maxTokens ?? 8192,
       ...(system ? { system } : {}),
       messages,
-      ...(req.jsonSchema ? { output_config: { format: { type: "json_schema", schema: req.jsonSchema } } } : {}),
+      ...(req.jsonSchema ? { output_config: { format: { type: "json_schema", schema: sanitizeJsonSchema(req.jsonSchema) } } } : {}),
       ...(req.onText ? { stream: true } : {}),
     }
 
     req.onText?.("")
-    const signal = AbortSignal.timeout(this.timeoutMs)
+    const timeoutSignal = AbortSignal.timeout(this.timeoutMs)
+    const signal = req.signal ? AbortSignal.any([req.signal, timeoutSignal]) : timeoutSignal
     let res: Response
     try {
       res = await this.fetchFn(`${BASE_URL}/v1/messages`, {
@@ -52,7 +63,8 @@ export class AnthropicProvider implements LLMProvider {
         signal,
       })
     } catch (e) {
-      throw signal.aborted
+      if (req.signal?.aborted) throw new LLMError("AI request cancelled.")
+      throw timeoutSignal.aborted
         ? new LLMTransientError(`request timed out after ${this.timeoutMs}ms`)
         : new LLMTransientError(e instanceof Error ? e.message : "network error")
     }
@@ -75,7 +87,8 @@ export class AnthropicProvider implements LLMProvider {
       data = req.onText ? await readMessageStream(res, req.onText) : (await res.json()) as MessagesResponse
     } catch (e) {
       if (e instanceof LLMError) throw e
-      throw signal.aborted
+      if (req.signal?.aborted) throw new LLMError("AI request cancelled.")
+      throw timeoutSignal.aborted
         ? new LLMTransientError(`request timed out after ${this.timeoutMs}ms`)
         : new LLMBadRequestError(e instanceof Error ? e.message : "malformed provider response")
     }

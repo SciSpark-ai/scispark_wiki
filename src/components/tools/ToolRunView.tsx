@@ -22,9 +22,10 @@ export function ToolRunView({ runId, ...nativeSurface }: { runId: string } & Nat
 }
 function RunObserver({ runId, profileId, standaloneReviewIds = [], reportInChat = false }: { runId: string; profileId?: string } & NativeReviewSurface) {
   const [run, setRun] = useState<ToolRunDto | null>(null), [text, setText] = useState(""), [error, setError] = useState<string | null>(null)
+  const [observerError, setObserverError] = useState<string | null>(null), [observeAttempt, setObserveAttempt] = useState(0)
   const [phase, setPhase] = useState<string | undefined>(), [reportId, setReportId] = useState<string | null>(null)
   const [busy, setBusy] = useState(false), [detached, setDetached] = useState(false)
-  const lifetime = useRef<AbortController | null>(null), pending = useRef(new Map<string, RunActionInput>()), sending = useRef(false)
+  const lifetime = useRef<AbortController | null>(null), wake = useRef<EventTarget | null>(null), pending = useRef(new Map<string, RunActionInput>()), sending = useRef(false)
   const apply = (snapshot: ToolRunDto) => {
     if (lifetime.current?.signal.aborted) return
     if (snapshot.id !== runId || (profileId && snapshot.profileId !== profileId)) throw new Error("This run belongs to another profile.")
@@ -33,13 +34,14 @@ function RunObserver({ runId, profileId, standaloneReviewIds = [], reportInChat 
   }
   useEffect(() => {
     const controller = new AbortController(); lifetime.current = controller
+    const wakeTarget = new EventTarget(); wake.current = wakeTarget
     const changed = (event: StorageEvent) => { if (event.key === PROFILE_CHANGED_KEY) { controller.abort(); setDetached(true) } }
     window.addEventListener("storage", changed)
     void (async () => {
       const initial = await getToolRunRemote(runId, fetch, controller.signal)
       if (controller.signal.aborted) return
       if (initial.id !== runId || (profileId && initial.profileId !== profileId)) throw new Error("This run belongs to another profile.")
-      setRun(initial); setText(initial.observation?.text ?? ""); setPhase(initial.observation?.phase)
+      setObserverError(null); setRun(initial); setText(initial.observation?.text ?? ""); setPhase(initial.observation?.phase)
       await watchToolRunRemote(runId, async event => {
         if (controller.signal.aborted) return
         if (event.type === "text") { const publicText = workflowPublicText(event.text); if (publicText !== null) setText(publicText); const nextPhase = workflowPublicPhase(event.text); if (nextPhase) setPhase(nextPhase) }
@@ -54,10 +56,14 @@ function RunObserver({ runId, profileId, standaloneReviewIds = [], reportInChat 
         if (controller.signal.aborted) return
         if (snapshot.profileId !== initial.profileId) throw new Error("Workflow profile changed")
         setRun(snapshot); if (snapshot.observation) { setText(snapshot.observation.text); setPhase(snapshot.observation.phase) }
-      })
-    })().catch(err => { if (!controller.signal.aborted) setError(err instanceof Error ? err.message : "Could not observe this run.") })
-    return () => { controller.abort(); window.removeEventListener("storage", changed) }
-  }, [runId, profileId])
+      }, wakeTarget)
+    })().catch(err => { if (!controller.signal.aborted) setObserverError(err instanceof Error ? err.message : "Could not observe this run.") })
+    return () => { controller.abort(); wake.current = null; window.removeEventListener("storage", changed) }
+  }, [runId, profileId, observeAttempt])
+  function reconnect() {
+    setObserverError(null)
+    setObserveAttempt(attempt => attempt + 1)
+  }
   async function request(action: Action) {
     const key = `${run?.eventCursor ?? 0}:${JSON.stringify(action)}`
     const storageKey = `scispark:run-action:${profileId ?? "local"}:${runId}:${key}`
@@ -71,6 +77,7 @@ function RunObserver({ runId, profileId, standaloneReviewIds = [], reportInChat 
     }
     const snapshot = await actOnToolRunRemote(runId, input)
     apply(snapshot)
+    wake.current?.dispatchEvent(new Event("wake"))
     return snapshot
   }
   async function act(action: Action) {
@@ -90,7 +97,15 @@ function RunObserver({ runId, profileId, standaloneReviewIds = [], reportInChat 
     finally { sending.current = false; if (!lifetime.current?.signal.aborted) setBusy(false) }
   }
   if (detached) return <p role="status" className="text-sm text-muted-text">Opening your profile…</p>
-  if (!run) return <p role={error ? "alert" : "status"} className="text-sm text-muted-text">{error ?? "Loading saved run…"}</p>
+  if (!run) {
+    if (observerError) {
+      return <div role="alert" className="space-y-3 rounded-card border border-border-warm bg-card-surface p-4 text-sm text-espresso">
+        <p>{observerError}</p>
+        <Button variant="secondary" onClick={reconnect}>Retry</Button>
+      </div>
+    }
+    return <p role="status" className="text-sm text-muted-text">Loading saved run…</p>
+  }
   const terminal = ["completed", "cancelled", "failed"].includes(run.status), observation = run.observation
   const active = !run.cancelRequested && !terminal
   const revisionTargets = [...new Set(observation?.uncertainSteps.flatMap(step => step.recovery?.kind === "native_revision" ? [step.recovery.reviewId] : []) ?? [])]
@@ -103,6 +118,7 @@ function RunObserver({ runId, profileId, standaloneReviewIds = [], reportInChat 
     <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-muted-text"><span>{run.usage.modelCalls} {run.usage.modelCalls === 1 ? "call" : "calls"} used</span><span>{run.usage.commandCalls} {run.usage.commandCalls === 1 ? "command" : "commands"} used</span><span>{Math.ceil(run.usage.activeSeconds)} {Math.ceil(run.usage.activeSeconds) === 1 ? "second" : "seconds"} used</span><span>{run.usage.costUsd === null ? "This engine does not report dollar cost. Call and time limits still apply." : `$${run.usage.costUsd.toFixed(2)} used`}</span></div>
     {observation?.usage.heldAttempts ? <p className="text-sm text-muted-text">Usage pending for {observation.usage.heldAttempts} attempt(s); reserved limits remain counted.</p> : null}
     {run.status === "running" && !run.cancelRequested ? <div>{phase && <p className="mb-2 text-sm text-muted-text">{phase}</p>}<StreamingReply text={text} label={phase ?? "Working…"} /></div> : text ? <ChatMarkdown text={text} /> : null}
+    {observerError && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border-warm bg-card-surface p-3 text-sm text-espresso"><p className="min-w-0 flex-1">{observerError}</p><Button variant="secondary" size="sm" onClick={reconnect}>Reconnect</Button></div>}
     {error && <p role="alert" className="text-sm text-espresso">{error}</p>}
     {active && <div className="space-y-3">
       {run.status === "paused_limit" && <p className="text-sm text-muted-text">Continue adds 30 calls, 60 commands, 30 minutes{run.allowance.costUsd === null ? "" : " and $2"} to this run.</p>}

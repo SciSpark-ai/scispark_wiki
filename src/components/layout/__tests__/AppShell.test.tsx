@@ -13,7 +13,7 @@ vi.mock("../NavHistoryTracker", () => ({ default: () => null }))
 vi.mock("../UserIdentityHydrator", () => ({ UserIdentityHydrator: () => null }))
 vi.mock("../ProfileGate", () => ({ ProfileGate: ({ children }: { children: ReactNode }) => children }))
 vi.mock("@/components/notes/SelectionToNoteBubble", () => ({ SelectionToNoteBubble: () => null }))
-vi.mock("@/components/companion/CompanionMascot", () => ({ CompanionMascot: () => null }))
+vi.mock("@/components/companion/CompanionMascot", () => ({ CompanionMascot: () => <div data-testid="companion-mascot" /> }))
 vi.mock("@/components/settings/SettingsModal", () => ({ default: () => null }))
 
 import { AppShell } from "../AppShell"
@@ -42,6 +42,36 @@ describe("App Router page ownership", () => {
         await act(async () => root.render(<AppShell><DestinationPage /></AppShell>))
         expect(container.textContent).toContain("Unsaved input")
         expect(mounts).toHaveBeenCalledTimes(1)
+      } finally {
+        await act(async () => root.unmount())
+      }
+    },
+  )
+
+  it.each(["/setup", "/onboarding", "/chat", "/chat/chat_1", "/papers"])(
+    "hides CompanionMascot on %s",
+    async (pathname) => {
+      const container = document.createElement("div")
+      const root = createRoot(container)
+      try {
+        route.pathname = pathname
+        await act(async () => root.render(<AppShell><p>Page</p></AppShell>))
+        expect(container.querySelector('[data-testid="companion-mascot"]')).toBeNull()
+      } finally {
+        await act(async () => root.unmount())
+      }
+    },
+  )
+
+  it.each(["/", "/wiki", "/paper/abc"])(
+    "renders CompanionMascot on %s",
+    async (pathname) => {
+      const container = document.createElement("div")
+      const root = createRoot(container)
+      try {
+        route.pathname = pathname
+        await act(async () => root.render(<AppShell><p>Page</p></AppShell>))
+        expect(container.querySelector('[data-testid="companion-mascot"]')).not.toBeNull()
       } finally {
         await act(async () => root.unmount())
       }

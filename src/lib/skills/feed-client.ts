@@ -18,8 +18,12 @@ export async function resumeFeedRefresh(
   fetchFn: typeof fetch = fetch,
   signal?: AbortSignal,
   cachedGeneratedAt?: string,
+  projectId?: string | null,
 ): Promise<FeedResult | null> {
-  const res = await fetchFn("/api/skills/feed/refresh", { method: "GET", cache: "no-store", signal,
+  const url = projectId
+    ? `/api/skills/feed/refresh?projectId=${encodeURIComponent(projectId)}`
+    : "/api/skills/feed/refresh"
+  const res = await fetchFn(url, { method: "GET", cache: "no-store", signal,
     ...(cachedGeneratedAt === undefined ? {} : { headers: { "x-feed-generated-at": cachedGeneratedAt } }),
   })
   if (!res.ok) throw new Error(`Could not reconnect to the feed refresh (${res.status}).`)
@@ -42,7 +46,7 @@ export async function resumeFeedRefresh(
  */
 
 /**
- * POST /api/skills/feed/refresh with an empty body; streams NDJSON progress
+ * POST /api/skills/feed/refresh with `{ projectId? }`; streams NDJSON progress
  * (`onStage` fires with each funnel stage as it starts: "strategy" ->
  * "retrieval" -> "rank" -> "rerank") and resolves with the finished FeedResult.
  */
@@ -50,15 +54,18 @@ export async function refreshFeed(
   onStage?: FeedProgress,
   fetchFn: typeof fetch = fetch,
   signal?: AbortSignal,
+  projectId?: string | null,
 ): Promise<FeedResult> {
   const res = await fetchFn("/api/skills/feed/refresh", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({}),
+    body: JSON.stringify(projectId ? { projectId } : {}),
     signal,
   })
   return readNdjson(res, progressListener(onStage)) as Promise<FeedResult>
 }
+
+export const refreshFeedRemote = refreshFeed
 
 export interface ConsolidationRunResult {
   status: "skipped" | "unchanged" | "applied"

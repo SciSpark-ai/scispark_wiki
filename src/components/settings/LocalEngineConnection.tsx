@@ -16,7 +16,7 @@ export function LocalEngineConnection({ engine, settings, onSaved, onConnected, 
 }) {
   const current = settings ?? DEFAULT_ENGINES
   const [models, setModels] = useState(current.models[engine])
-  const [timeout, setTimeoutSeconds] = useState(current.timeoutSeconds)
+  const [timeoutInput, setTimeoutInput] = useState(String(current.timeoutSeconds))
   const [status, setStatus] = useState<EngineStatus | null>(null)
   const [loadingModels, setLoadingModels] = useState(true)
   const [busy, setBusy] = useState(false)
@@ -32,8 +32,9 @@ export function LocalEngineConnection({ engine, settings, onSaved, onConnected, 
       .finally(() => { if (alive) setLoadingModels(false) })
     return () => { alive = false }
   }, [engine])
-  const dirty = models.strong.trim() !== current.models[engine].strong || models.fast.trim() !== current.models[engine].fast || timeout !== current.timeoutSeconds
-  const candidate = EngineSettingsSchema.safeParse({ ...current, kind: engine, models: { ...current.models, [engine]: models }, timeoutSeconds: timeout })
+  const parsedTimeout = timeoutInput.trim() === "" ? NaN : Number(timeoutInput)
+  const dirty = models.strong.trim() !== current.models[engine].strong || models.fast.trim() !== current.models[engine].fast || parsedTimeout !== current.timeoutSeconds
+  const candidate = EngineSettingsSchema.safeParse({ ...current, kind: engine, models: { ...current.models, [engine]: models }, timeoutSeconds: parsedTimeout })
   const unavailable = engine === "codex" && status?.models ? [...new Set(Object.values(models).map(id => id.trim()).filter(id => !status.models!.some(m => m.id === id)))] : []
   const canSave = candidate.success && (engine !== "codex" || !!status?.models) && unavailable.length === 0
   const inputClass = "mt-1 w-full rounded-btn border border-border-warm bg-card-surface px-3 py-2 text-sm text-espresso focus-visible:outline-2 focus-visible:outline-accent-ink"
@@ -57,7 +58,7 @@ export function LocalEngineConnection({ engine, settings, onSaved, onConnected, 
         const unavailable = Object.values(next.models.codex).filter(id => !result.models!.some(m => m.id === id))
         if (unavailable.length) throw new Error(`${[...new Set(unavailable)].join(", ")} is not available in this Codex CLI's model list. Choose an available model below; no model request was sent.`)
       }
-      await patchSettings({ engines: next }); onSaved(next); setModels(next.models[engine])
+      await patchSettings({ engines: next }); onSaved(next); setModels(next.models[engine]); setTimeoutInput(String(next.timeoutSeconds))
       if (test) {
         const res = await fetch("/api/settings/test-connection", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })
         const body = await res.json() as { result?: { status: string; error?: string }; error?: string }
@@ -80,7 +81,7 @@ export function LocalEngineConnection({ engine, settings, onSaved, onConnected, 
       <p className="text-xs leading-relaxed text-muted-text">Choose the same model for both, or use different models for each step. {engine === "codex" ? "After updating Codex, Check connection refreshes the available models." : "Use Custom model for another Claude model ID available to your account."} Saving applies to new requests in this profile.</p>
       {engine === "codex" && <p className="text-xs leading-relaxed text-muted-text">{status?.models ? "Choices come from the Codex CLI installed on this computer." : status?.modelsError ?? (loadingModels ? "Checking the installed Codex CLI for available models…" : "Use Check connection to load available models.")}</p>}
       {unavailable.length > 0 && <p role="alert" className="text-sm text-espresso">{unavailable.join(", ")} is not available in this Codex CLI&apos;s model list. Choose an available model; no model request has been sent.</p>}
-      <label className="block text-[13px] text-espresso">Timeout per request (seconds)<input aria-label="Timeout per request (seconds)" type="number" min={30} max={600} className={inputClass} value={timeout} onChange={(e) => { setTimeoutSeconds(Number(e.target.value)); setMessage("") }} /></label>
+      <label className="block text-[13px] text-espresso">Timeout per request (seconds)<input aria-label="Timeout per request (seconds)" type="number" min={30} max={600} className={inputClass} value={timeoutInput} onChange={(e) => { setTimeoutInput(e.target.value); setMessage("") }} /></label>
       <p className="text-xs leading-relaxed text-muted-text">Output-token limits are approximate for local agents. Requests stop at the timeout; usage may already have been consumed. Checking the connection does not run an AI request.</p>
       {dirty && <p role="status" className="text-xs text-espresso">Unsaved changes</p>}
       {!candidate.success && <p role="alert" className="text-xs text-espresso">Enter a model ID of 1–150 characters using letters, numbers, dots, dashes, underscores, slashes or colons, starting with a letter or number, and a whole-number timeout from 30 to 600 seconds.</p>}
@@ -92,6 +93,12 @@ export function LocalEngineConnection({ engine, settings, onSaved, onConnected, 
       </div>
     </fieldset>
     {status && <p role="status" className="text-sm leading-relaxed text-espresso">{status.version ? `${engineLabel(engine)} ${status.version}. ` : ""}{status.message}</p>}
+    {status && status.state !== "ready" && status.detail && (
+      <details className="rounded-btn border border-border-warm bg-card-surface/60 px-3 py-2 text-xs text-muted-text">
+        <summary className="cursor-pointer select-none font-medium text-espresso">Details</summary>
+        <pre className="mt-2 whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-secondary-dark">{status.detail}</pre>
+      </details>
+    )}
     {status?.state === "ready" && !discoveryDismissed && <div className="flex flex-wrap items-center gap-3 rounded-xl border border-border-warm p-3"><Link href="/tools" className="rounded-pill border border-border-warm px-4 py-2 text-sm text-espresso">Find installed skills</Link><button type="button" className="rounded-pill px-3 py-2 text-sm text-muted-text" onClick={() => { void updateToolsProfileRemote({ action: "dismiss-discovery", operationId: crypto.randomUUID(), dismissed: true }).then(() => setDiscoveryDismissed(true)).catch(() => setMessage("Could not save this preference. Try again.")) }}>Dismiss</button></div>}
     {message && <p role="status" className="text-sm leading-relaxed text-espresso">{message}</p>}
   </div>

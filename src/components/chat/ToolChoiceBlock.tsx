@@ -4,16 +4,21 @@ import Link from "next/link"
 import type { ToolChoice, ToolRef } from "@/lib/extensions/contracts"
 import { chooseToolRemote, ToolChoiceRemoteConflict } from "@/lib/extensions/client"
 import { ToolRunBlock } from "./ToolRunBlock"
-export function ToolChoiceBlock({ choice: initial }: { choice: ToolChoice }) {
+export function ToolChoiceBlock({ choice: initial, onSelected }: { choice: ToolChoice; onSelected?: (tool: ToolRef) => void }) {
   const [choice, setChoice] = useState(initial), [busy, setBusy] = useState(false), [error, setError] = useState<string | null>(null), [runId, setRunId] = useState<string | null>(null)
   const request = useRef<{ tool: ToolRef; operationId: string } | null>(null), sending = useRef(false)
   async function choose(tool: ToolRef) {
     if (sending.current) return
     sending.current = true; setBusy(true); setError(null)
     request.current ??= { tool, operationId: choice.id }
-    try { setRunId((await chooseToolRemote(choice.id, request.current.tool, request.current.operationId)).id) }
+    try {
+      const run = await chooseToolRemote(choice.id, request.current.tool, request.current.operationId)
+      onSelected?.(run.tool)
+      setRunId(run.id)
+    }
     catch (error) {
-      if (error instanceof ToolChoiceRemoteConflict) { setChoice(error.choice); request.current = null }
+      if (error instanceof ToolChoiceRemoteConflict) setChoice(error.choice)
+      request.current = null
       setError(error instanceof Error ? error.message : "Could not select this tool.")
     } finally { sending.current = false; setBusy(false) }
   }

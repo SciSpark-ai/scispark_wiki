@@ -265,4 +265,63 @@ describe("maybeAutoRefreshTrending", () => {
     expect(backoffMs(3)).toBe(2 * HOUR)
     expect(backoffMs(5)).toBe(6 * HOUR)
   })
+
+  it("H12: preserves healthy cache and keeps/increments backoff on total OpenAlex outage", async () => {
+    const storage = new MemoryVaultStorage()
+    await saveTrendingSettings(storage, { fields: [{ slug: "nlp", label: "NLP" }], cadence: "weekly", anchors: [NEURO], anchorsOverridden: true })
+    // Seed a stale but populated healthy cached board on disk.
+    await storage.write(
+      DASHBOARD_CACHE_PATH,
+      JSON.stringify({
+        version: TRENDING_BOARD_VERSION,
+        anchors: [NEURO],
+        overview: { totalRecent: 40, topTopicLabel: "Auditory Attention Decoding", topTopicGrowth: 3, relevantCount: 1 },
+        topics: [{
+          key: "T1", label: "Auditory Attention Decoding", discipline: "Neuroscience",
+          growth: 3, recentCount: 40, priorCount: 10, recentShare: 0.4, priorShare: 0.1,
+          papers: [], why: "cached why", relevant: true,
+        }],
+        breakouts: [],
+        crossDisciplineNote: null,
+        generatedAt: "2026-07-01T00:00:00.000Z", // stale
+      }),
+    )
+
+    const result = await maybeAutoRefreshTrending(storage, {
+      ...deps,
+      topicGroupFn: async () => { throw new Error("openalex 503") },
+      topWorksFn: async () => [],
+    })
+    expect(result).toBe("failed")
+    // Healthy cached board survives intact on disk.
+    const cached = await loadBoard(storage)
+    expect(cached?.topics.map((t) => t.key)).toEqual(["T1"])
+    // Backoff failure marker was written (not cleared).
+    const markerRaw = await storage.read(REFRESH_FAILURE_PATH)
+    expect(markerRaw).not.toBeNull()
+    expect(JSON.parse(markerRaw!).consecutiveFailures).toBe(1)
+
+    // Immediate retry stays in backoff.
+    const nextResult = await maybeAutoRefreshTrending(storage, deps)
+    expect(nextResult).toBe("backoff")
+  })
+
+  it("re-derives and refreshes when non-overridden Profile interests change from derivedFromFingerprint", async () => {
+    const storage = new MemoryVaultStorage()
+    await saveTrendingSettings(storage, {
+      fields: [],
+      cadence: "weekly",
+      anchors: [OLD_ANCHOR],
+      anchorsOverridden: false,
+      derivedFromFingerprint: "compilers",
+    })
+    // Time-fresh board for Computer Science, but interests.md now says Neuroscience.
+    await writeBoard(storage, NOW().toISOString(), [OLD_ANCHOR])
+    await storage.write("interests.md", "# Interests\n\n## Active topics\n\n- Neuroscience\n")
+
+    const provider = new MockProvider([structured(BRIEFS)])
+    const result = await maybeAutoRefreshTrending(storage, { ...deps, providerOverride: { strong: provider } })
+    expect(result).toBe("refreshed")
+    expect((await loadBoard(storage))?.anchors).toEqual([NEURO])
+  })
 })

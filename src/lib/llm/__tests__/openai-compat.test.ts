@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from "vitest"
 import { OpenAICompatProvider, openAIProvider, openRouterProvider, isStructuredOutputRejection, getFallbackStats, resetFallbackStats } from "../providers/openai-compat"
-import { LLMAuthError, LLMBadRequestError, LLMRateLimitError, LLMTransientError } from "../types"
+import { LLMError, LLMAuthError, LLMBadRequestError, LLMRateLimitError, LLMTransientError, isRetryable } from "../types"
 
 /** A fetch stub that returns a scripted response per call, capturing each request body.
  * Used to exercise the GMI-flake prompt-JSON fallback (first call 400s, second 200s). */
@@ -419,5 +419,18 @@ describe("OpenAICompatProvider", () => {
     expect(headers.authorization).toBe("Bearer sk-test")
     expect(headers["HTTP-Referer"]).toBeTruthy()
     expect(headers["X-Title"]).toBeTruthy()
+  })
+
+  it("wires req.signal to abort immediately as non-retryable LLMError", async () => {
+    const midFlight = new AbortController()
+    const hangingFetch = ((_url: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true })
+        queueMicrotask(() => midFlight.abort())
+      })) as typeof fetch
+    const p = new OpenAICompatProvider("openai", "sk-test", "https://api.openai.com/v1", hangingFetch, 10_000)
+    const err = await p.complete("gpt-4o", { messages: [{ role: "user", content: "hi" }], signal: midFlight.signal }).catch((e) => e)
+    expect(err).toBeInstanceOf(LLMError)
+    expect(isRetryable(err)).toBe(false)
   })
 })

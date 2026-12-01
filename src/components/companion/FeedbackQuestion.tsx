@@ -52,7 +52,7 @@ export function FeedbackQuestion({ question }: { question: CompanionStore["feedb
   return <div ref={panel} tabIndex={-1} role="dialog" aria-label={`Paper feedback with ${name}`} aria-busy={saving}
     data-feedback-question
     onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); close() } }}
-    className="absolute bottom-full right-0 mb-3 max-h-[calc(100dvh-100px)] w-[min(360px,calc(100vw-40px))] overflow-y-auto overscroll-contain rounded-card border border-border-warm bg-light-surface p-5 text-espresso shadow-lg focus:outline-none">
+    className="absolute bottom-full right-0 mb-3 max-h-[calc(100dvh-144px)] lg:max-h-[calc(100dvh-100px)] w-[min(360px,calc(100vw-40px))] overflow-y-auto overscroll-contain rounded-card border border-border-warm bg-light-surface p-5 text-espresso shadow-lg focus:outline-none">
     <div className="flex items-center justify-between gap-3">
       <p className="text-[14px] font-medium">{name}</p>
       <button type="button" aria-label="Close feedback question" disabled={saving} onClick={close} className="rounded-full p-2 text-muted-text hover:text-espresso focus-visible:ring-2 focus-visible:ring-orange disabled:opacity-40"><X size={16} /></button>

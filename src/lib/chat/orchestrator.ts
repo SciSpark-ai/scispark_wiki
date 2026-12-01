@@ -261,7 +261,7 @@ async function askChatTurn(storage: VaultStorage, opts: AskChatOpts): Promise<As
   // toward refusing a question it could otherwise answer. Dropping before the
   // slice also means a failed turn doesn't evict a real one from the window.
   const history = session.messages
-    .filter((m) => m.error === undefined)
+    .filter((m) => m.error === undefined && !m.systemNotice)
     .slice(-MAX_HISTORY_TURNS)
     .map((m) => ({ role: m.role, content: m.selection ? `Selected passage: ${m.selection.text}\n${m.content}` : m.content }))
 
@@ -292,7 +292,9 @@ async function routeToolQuestion(opts: AskChatOpts, session: ChatSession): Promi
   // can suppress routing or obtain this authorization.
   if (!ctx || currentRunAttemptScope() || input.selection || input.readSourcesOnly) return null
   const previousRun = session.messages.slice(0, -1).toReversed().flatMap(m => m.blocks ?? []).find(b => b.type === "tool-run")
-  const followup = /^(?:continue|resume|retry|keep going|carry on)\b/i.test(input.question)
+  // Only a standalone continuation reuses the old run. A newly selected tool
+  // or a request such as "continue with a literature review" needs fresh routing.
+  const followup = !input.explicitTool && /^(?:please\s+)?(?:continue|resume|retry|keep going|carry on)(?:\s+(?:it|(?:this|that|the)\s+(?:run|review|search|task)))?[.!?\s]*$/i.test(input.question.trim())
   const operationId = input.operationId ?? `turn_${session.messages.length}`
   const intentInput = { question: input.question, operationId, sessionId: session.id, contextRefs: session.paperContext ? [`wiki/papers/${session.paperContext.slug}`] : session.projectId ? [`project:${session.projectId}`] : [],
     ...(input.explicitTool ? { explicitTool: input.explicitTool } : {}), ...(input.sources ? { sources: input.sources } : {}),
@@ -492,25 +494,14 @@ async function answerQuestion(
   const reviewAnswer = await answerFromReview(storage, opts, history, project, session)
   if (reviewAnswer) return reviewAnswer
 
-  // A follow-up can read saved online results without fetching them again.
-  // Read-sources-only retains its existing, narrower knowledge-base semantics.
-  const searchBlock = input.readSourcesOnly ? undefined : session?.messages.toReversed().flatMap((m) => m.blocks ?? []).find((b) => b.type === "paper-results")
-  if (searchBlock?.type === "paper-results") {
-    const items = searchBlock.result.items
-    const selected: typeof items = []
-    let context = ""
-    for (const item of items) {
-      const block = `[search-paper-${selected.length + 1}] ${item.paper.title}\nAbstract (not full text): ${(item.paper.abstract ?? "Not available").slice(0, 6000)}\n\n`
-      if (context.length + block.length > MAX_CONTEXT_CHARS_TOTAL) break
-      selected.push(item); context += block
-    }
-    opts.onProgress?.("answering")
-    const run = await runSkill({ skill: chatAnswerSkill, storage, settings: opts.settings, providerOverride: opts.providerOverride, now: opts.now, onText: opts.onText,
-      input: { question: input.question, context, history, readSourcesOnly: true, projectInstructions: project?.instructions } })
-    if (run.status !== "ok" || !run.output) return { role: "assistant", content: "I couldn't answer from the saved paper results. Your question is saved.", error: run.error ?? "Answer unavailable" }
-    const cited = new Set(run.output.citedPageIds)
-    const papers = selected.filter((_, i) => cited.has(`search-paper-${i + 1}`)).map((item) => item.paper)
-    return { role: "assistant", content: run.output.answer, blocks: [{ type: "paper-citations", papers }] }
+  // A follow-up can fuse saved online search results WITH the user's knowledge
+  // base without fetching search results again. Read-sources-only retains its
+  // narrower, strictly saved-papers-only knowledge-base semantics.
+  const searchBlock = input.readSourcesOnly
+    ? undefined
+    : session?.messages.toReversed().flatMap((m) => m.blocks ?? []).find((b) => b.type === "paper-results")
+  if (searchBlock?.type === "paper-results" && searchBlock.result.items.length > 0) {
+    return answerFromSearchAndKnowledgeBase(storage, opts, history, searchBlock.result.items, project)
   }
 
   // The page itself is the default evidence, including papers not saved to the
@@ -622,6 +613,159 @@ async function answerQuestion(
   }
 }
 
+type SearchResultItem = Extract<NonNullable<ChatMessage["blocks"]>[number], { type: "paper-results" }>["result"]["items"][number]
+
+function renderSearchItems(items: SearchResultItem[], maxChars: number): { context: string; selected: SearchResultItem[] } {
+  const selected: SearchResultItem[] = []
+  let context = ""
+  for (const item of items) {
+    const block = `[search-paper-${selected.length + 1}] ${item.paper.title}\nAbstract (not full text): ${(item.paper.abstract ?? "Not available").slice(0, 6000)}\n\n`
+    if (context.length + block.length > maxChars) break
+    selected.push(item)
+    context += block
+  }
+  return { context: context.trimEnd(), selected }
+}
+
+/**
+ * Dual-source follow-up answering: combines persisted Find papers abstracts
+ * (`<<<SEARCH-RESULTS>>>`) with matching Knowledge Base pages (`<<<KNOWLEDGE-BASE>>>`)
+ * under a shared context budget, validating citations cleanly against both sets
+ * and degrading gracefully to search-only if KB loading fails.
+ */
+async function answerFromSearchAndKnowledgeBase(
+  storage: VaultStorage,
+  opts: AskChatOpts,
+  history: Array<{ role: "user" | "assistant"; content: string }>,
+  items: SearchResultItem[],
+  project?: ProjectDetail,
+): Promise<ChatMessage> {
+  const { input } = opts
+  const emptyBundle: Bundle = { pages: new Map(), links: [], errors: [] }
+
+  let kbError: string | null = null
+  let kbCandidates: WikiPage[] = []
+  try {
+    const kbBundle = await loadBundle(storage)
+    if (kbBundle.pages.size === 0 && kbBundle.errors.length > 0) {
+      kbError = kbBundle.errors.map((e) => `${e.path}: ${e.message}`).join("; ")
+    } else {
+      kbCandidates = candidatePages(kbBundle, false, project?.id)
+    }
+  } catch (err) {
+    kbError = err instanceof Error ? err.message : String(err)
+  }
+
+  let selectionFallback = false
+  let skippedPageIds: string[] = []
+  let truncatedPageIds: string[] = []
+  let kbContext = ""
+  let kbIncludedBundle: Bundle = emptyBundle
+  let searchRendered = renderSearchItems(items, MAX_CONTEXT_CHARS_TOTAL)
+
+  if (kbCandidates.length > 0) {
+    const candidateBundle: Bundle = {
+      pages: new Map(kbCandidates.map((page) => [page.id, page])),
+      links: [],
+      errors: [],
+    }
+    try {
+      opts.onProgress?.("selecting")
+      const selected = await selectPages(storage, opts, candidateBundle, history)
+      selectionFallback = selected.selectionFallback
+      if (selected.pageIds.length > 0) {
+        const halfBudget = Math.floor(MAX_CONTEXT_CHARS_TOTAL / 2)
+        if (searchRendered.context.length <= halfBudget) {
+          const kbBudget = Math.max(0, MAX_CONTEXT_CHARS_TOTAL - searchRendered.context.length)
+          const assembled = await assembleContext(storage, candidateBundle, selected.pageIds, kbBudget)
+          kbContext = assembled.context
+          kbIncludedBundle = assembled.includedBundle
+          skippedPageIds = assembled.skippedPageIds
+          truncatedPageIds = assembled.truncatedPageIds
+        } else {
+          const assembled = await assembleContext(storage, candidateBundle, selected.pageIds, halfBudget)
+          kbContext = assembled.context
+          kbIncludedBundle = assembled.includedBundle
+          skippedPageIds = assembled.skippedPageIds
+          truncatedPageIds = assembled.truncatedPageIds
+          const searchBudget = Math.max(halfBudget, MAX_CONTEXT_CHARS_TOTAL - kbContext.length)
+          searchRendered = renderSearchItems(items, searchBudget)
+        }
+      } else {
+        kbContext = "(no pages in the knowledge base matched this question)"
+      }
+    } catch (err) {
+      kbError = err instanceof Error ? err.message : String(err)
+    }
+  }
+
+  opts.onProgress?.("answering")
+  const companionName = await resolveCompanionName(storage)
+  const run = await runSkill({
+    skill: chatAnswerSkill,
+    storage,
+    settings: opts.settings,
+    providerOverride: opts.providerOverride,
+    now: opts.now,
+    onText: opts.onText,
+    input: {
+      question: input.question,
+      context: kbContext,
+      searchContext: searchRendered.context,
+      history,
+      readSourcesOnly: false,
+      ...(project?.instructions.trim() ? { projectInstructions: project.instructions } : {}),
+      ...(companionName !== undefined ? { companionName } : {}),
+    },
+  })
+
+  const base: ChatMessage = {
+    role: "assistant",
+    content: "",
+    citedPageIds: [],
+    readSourcesOnly: false,
+    ...(selectionFallback ? { selectionFallback: true } : {}),
+    ...(skippedPageIds.length > 0 ? { skippedPageIds } : {}),
+    ...(truncatedPageIds.length > 0 ? { truncatedPageIds } : {}),
+  }
+
+  if (run.status !== "ok" || !run.output) {
+    return {
+      ...base,
+      content: "I couldn't answer from the saved paper results. Your question is saved.",
+      error: run.error ?? "Answer unavailable",
+    }
+  }
+
+  const searchPaperById = new Map(
+    searchRendered.selected.map((item, i) => [`search-paper-${i + 1}`, item.paper]),
+  )
+  const citedSearchIds = new Set<string>()
+  const citedSearchPapers: SearchResultItem["paper"][] = []
+  const rawKbCandidates: string[] = []
+  for (const raw of run.output.citedPageIds) {
+    const normalized = raw.trim().replace(/^\[+|\]+$/g, "")
+    const matchedPaper = searchPaperById.get(normalized)
+    if (matchedPaper) {
+      if (!citedSearchIds.has(normalized)) {
+        citedSearchIds.add(normalized)
+        citedSearchPapers.push(matchedPaper)
+      }
+    } else {
+      rawKbCandidates.push(raw)
+    }
+  }
+  const citedKbPageIds = resolveIds(rawKbCandidates, kbIncludedBundle)
+
+  return {
+    ...base,
+    content: run.output.answer,
+    citedPageIds: citedKbPageIds,
+    ...(citedSearchPapers.length > 0 ? { blocks: [{ type: "paper-citations", papers: citedSearchPapers }] } : {}),
+    ...(kbError ? { error: `Could not read your knowledge base (${kbError}); answered from search results only.` } : {}),
+  }
+}
+
 /** Read-Sources-Only narrows the candidate pool to `paper` pages — the switch
  * changes the candidate set, not the pipeline (SP5 §1). */
 function candidatePages(
@@ -724,6 +868,7 @@ async function assembleContext(
   storage: VaultStorage,
   candidateBundle: Bundle,
   pageIds: string[],
+  maxTotalChars: number = MAX_CONTEXT_CHARS_TOTAL,
 ): Promise<AssembledContext> {
   const blocks: string[] = []
   const included = new Map<string, WikiPage>()
@@ -745,7 +890,7 @@ async function assembleContext(
       const separator = blocks.length === 0 ? "" : "\n\n---\n\n"
       const rendered = renderContextBlock(fresh)
       const perPage = rendered.slice(0, MAX_CONTEXT_CHARS_PER_PAGE)
-      const remaining = Math.max(0, MAX_CONTEXT_CHARS_TOTAL - usedChars - separator.length)
+      const remaining = Math.max(0, maxTotalChars - usedChars - separator.length)
       const block = perPage.slice(0, remaining)
       if (rendered.length > block.length && !truncatedPageIds.includes(id)) {
         truncatedPageIds.push(id)
@@ -825,14 +970,15 @@ function noCandidatesMessage(
     }
   }
 
+  const noticeKind: "empty-kb" | "empty-project" = project ? "empty-project" : "empty-kb"
   const content = project
     ? readSourcesOnly
       ? `“${project.title}” has no paper members yet, so there are no project sources to read from.`
       : `“${project.title}” has no members yet, so there is no project context to answer from.`
     : readSourcesOnly
-    ? "You have no saved papers yet, so there are no sources for me to read from. Search for papers on /papers and save one — then ask me again."
-    : "Your knowledge base is empty, so there is nothing for me to answer from yet. Search for papers on /papers and save one — then ask me again."
-  return { role: "assistant", content, citedPageIds: [], readSourcesOnly }
+    ? "You have no saved papers yet, so there are no saved paper sources to read from. Use Find papers below to search right here, or save papers from the Home Feed — then ask me again."
+    : "Your knowledge base is empty, so there is nothing saved for me to answer from yet. Use Find papers below to search right here, or save papers from the Home Feed — then ask me again."
+  return { role: "assistant", content, citedPageIds: [], readSourcesOnly, systemNotice: true, noticeKind }
 }
 
 /** The user's companion name for the answer's tone wrap; undefined (persona default) on any failure. */

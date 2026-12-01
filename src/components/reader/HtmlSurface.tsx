@@ -18,6 +18,7 @@ export interface SurfaceSelection {
   text: string
   rectTop: number
   rectLeft: number
+  rectBottom?: number
 }
 
 export interface HtmlSurfaceProps {
@@ -150,6 +151,7 @@ export default function HtmlSurface({ html, sourceUrl, onPlainText, onSelectionC
       text: surfaceText.slice(offsets.start, offsets.end),
       rectTop: rect.top,
       rectLeft: rect.left,
+      rectBottom: rect.bottom,
     })
   }, [])
 

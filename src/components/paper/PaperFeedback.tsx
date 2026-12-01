@@ -1,25 +1,73 @@
 "use client"
 
-import { useEffect, useState } from "react"
+import { useEffect, useId, useState, useSyncExternalStore } from "react"
 import { ThumbsDown, ThumbsUp } from "lucide-react"
 import { usePaperFeedbackStore } from "@/stores/paper-feedback-store"
 import { useCompanionStore } from "@/stores/companion-store"
 import { clearRecommendationFeedbackRemote, FEEDBACK_CHANGED_EVENT, sendRecommendationFeedback } from "@/lib/recommendation/client"
 import type { FeedbackReason } from "@/lib/recommendation/contract"
 
+// Track mounted instances so a single global window listener reloads the store
+// and only one banner surfaces a global store load error when many feed cards
+// mount together.
+const mountedOwners: string[] = []
+const ownerListeners = new Set<() => void>()
+let windowListenerBound = false
+
+function handleGlobalReload() {
+  void usePaperFeedbackStore.getState().reload()
+}
+
+function notifyOwnerChange() {
+  for (const listener of ownerListeners) listener()
+}
+
+function subscribeOwner(listener: () => void): () => void {
+  ownerListeners.add(listener)
+  return () => { ownerListeners.delete(listener) }
+}
+
+function getCurrentOwner(): string | null {
+  return mountedOwners[0] ?? null
+}
+
+function registerInstance(id: string): () => void {
+  mountedOwners.push(id)
+  if (!windowListenerBound && typeof window !== "undefined") {
+    windowListenerBound = true
+    window.addEventListener(FEEDBACK_CHANGED_EVENT, handleGlobalReload)
+    window.addEventListener("focus", handleGlobalReload)
+  }
+  notifyOwnerChange()
+  return () => {
+    const idx = mountedOwners.indexOf(id)
+    if (idx !== -1) mountedOwners.splice(idx, 1)
+    if (mountedOwners.length === 0 && windowListenerBound && typeof window !== "undefined") {
+      windowListenerBound = false
+      window.removeEventListener(FEEDBACK_CHANGED_EVENT, handleGlobalReload)
+      window.removeEventListener("focus", handleGlobalReload)
+    }
+    notifyOwnerChange()
+  }
+}
+
 export function PaperFeedback({ paperKey, title }: { paperKey: string; title: string }) {
-  const state = usePaperFeedbackStore()
+  const instanceId = useId()
+  const entry = usePaperFeedbackStore((s) => s.entries[paperKey])
+  const ready = usePaperFeedbackStore((s) => s.ready)
+  const storeError = usePaperFeedbackStore((s) => s.error)
+  const pending = usePaperFeedbackStore((s) => Boolean(s.pending[paperKey]))
+  const ownerId = useSyncExternalStore(subscribeOwner, getCurrentOwner, () => null)
   const [error, setError] = useState<string | null>(null)
   const [announcement, setAnnouncement] = useState("")
-  const entry = state.entries[paperKey]
   const selected = entry?.reason === "more_like_this" ? "up" : entry && entry.reason !== "dismiss" ? "down" : null
+
   useEffect(() => {
-    const reload = () => { void usePaperFeedbackStore.getState().reload() }
-    reload()
-    window.addEventListener(FEEDBACK_CHANGED_EVENT, reload)
-    window.addEventListener("focus", reload)
-    return () => { window.removeEventListener(FEEDBACK_CHANGED_EVENT, reload); window.removeEventListener("focus", reload) }
-  }, [paperKey])
+    const unregister = registerInstance(instanceId)
+    void usePaperFeedbackStore.getState().reload()
+    return unregister
+  }, [instanceId])
+
   async function vote(direction: "up" | "down") {
     const current = usePaperFeedbackStore.getState()
     if (current.pending[paperKey] || !current.ready || current.error) return
@@ -46,20 +94,33 @@ export function PaperFeedback({ paperKey, title }: { paperKey: string; title: st
       await current.reload()
     } finally { current.setPending(paperKey, false) }
   }
+
+  const visibleStoreError = ownerId === instanceId ? storeError : null
+  const alertMessage = error ?? visibleStoreError
+
   return <div onClick={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()}>
     <div className="flex items-center gap-1">
       {(["up", "down"] as const).map((direction) => {
         const Icon = direction === "up" ? ThumbsUp : ThumbsDown
         const active = selected === direction
         const label = direction === "up" ? "More like this" : "Less like this"
-        return <button key={direction} type="button" aria-label={label} title={active ? `Clear ${label.toLowerCase()} vote` : label} aria-pressed={active}
-          disabled={!state.ready || Boolean(state.error) || state.pending[paperKey]} onClick={() => void vote(direction)}
+        return <button key={direction} type="button" aria-label={label} title={storeError ?? (active ? `Clear ${label.toLowerCase()} vote` : label)} aria-pressed={active}
+          disabled={!ready || Boolean(storeError) || pending} onClick={() => void vote(direction)}
           className={`flex h-9 w-9 items-center justify-center rounded-full transition-colors focus-visible:ring-2 focus-visible:ring-orange disabled:opacity-40 ${active ? "bg-orange/15 text-accent-ink" : "text-muted-text hover:bg-card-surface hover:text-espresso"}`}>
           <Icon size={17} fill={active ? "currentColor" : "none"} aria-hidden="true" />
         </button>
       })}
     </div>
     <span role="status" className="sr-only">{announcement}</span>
-    {(error || state.error) && <p role="alert" className="mt-2 max-w-xs text-[12px] text-espresso">{error || state.error}{state.error && <button type="button" className="ml-2 text-accent-ink underline" onClick={() => void state.reload()}>Retry</button>}</p>}
+    {alertMessage && (
+      <p role="alert" className="mt-2 max-w-xs text-[12px] text-espresso">
+        {alertMessage}
+        {visibleStoreError && (
+          <button type="button" className="ml-2 text-accent-ink underline" onClick={() => void usePaperFeedbackStore.getState().reload()}>
+            Retry
+          </button>
+        )}
+      </p>
+    )}
   </div>
 }

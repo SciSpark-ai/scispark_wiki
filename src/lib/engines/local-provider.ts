@@ -2,6 +2,7 @@ import { mkdtemp, writeFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { LLMError, LLMLocalEngineError, type LLMProvider, type LLMRequest, type LLMResult, type LLMUsage } from "../llm/types"
+import { parseJsonLoosely } from "../llm/json"
 import { engineLabel, type EngineSettings, type LocalEngine } from "./contracts"
 import { engineExecutable, runEngineProcess } from "./process"
 import { localEngineStatus } from "./status"
@@ -76,6 +77,9 @@ export class CompletionEvents {
       if (e.type === "stream_event" && e.event?.type === "content_block_delta" && e.event.index === this.structuredBlock && e.event.delta?.type === "input_json_delta") {
         this.text += e.event.delta.partial_json; this.onText?.(this.text)
       }
+      if (e.type === "stream_event" && e.event?.type === "content_block_stop" && e.event.index === this.structuredBlock) {
+        this.structuredBlock = undefined
+      }
       if (e.type === "stream_event" && e.event?.type === "content_block_delta" && e.event.delta?.type === "text_delta") {
         this.text += e.event.delta.text; this.onText?.(this.text)
       }
@@ -90,7 +94,8 @@ export class CompletionEvents {
           return
         }
         this.json = e.structured_output
-        this.text = this.json !== undefined ? JSON.stringify(this.json) : typeof e.result === "string" ? e.result : this.text
+        if (this.json !== undefined) this.text = JSON.stringify(this.json)
+        else if (typeof e.result === "string" && (e.result.length > 0 || !this.text)) this.text = e.result
         this.onText?.(this.text); this.setUsage(e.usage)
       }
     }
@@ -135,7 +140,8 @@ export class LocalEngineProvider implements LLMProvider {
         : await runEngineProcess({ executable, args: completionArguments(this.engine, model, req, schemaPath), cwd,
         input: prompt, timeoutMs: this.settings.timeoutSeconds * 1000, signal: req.signal, onLine: (line) => events.accept(line) })
       if (result.code !== 0 || events.failed || !events.done || !events.text.trim()) throw new LLMError(events.failureMessage ?? engineFailureMessage(this.engine, result.stderr) ?? `${engineLabel(this.engine)} did not return a completed response. The CLI did not provide a recognized cause. Usage may have been consumed; no automatic retry was made.`)
-      return { text: events.text, json: events.json, usage: events.usage, provider: this.id, model, stopReason: "stop" }
+      const json = events.json !== undefined ? events.json : req.jsonSchema ? parseJsonLoosely(events.text) : undefined
+      return { text: events.text, json, usage: events.usage, provider: this.id, model, stopReason: "stop" }
     } catch (error) {
       if (dispatched) throw new LLMLocalEngineError(error instanceof Error ? error.message : "Local engine failed.", events.usage, model)
       throw error

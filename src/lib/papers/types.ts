@@ -13,6 +13,15 @@ export interface PaperAuthor {
   openalexId?: string
 }
 
+/** Optional source/venue standing metadata carried directly from upstream source APIs (e.g. OpenAlex). */
+export interface PaperSourceQuality {
+  isCore?: boolean
+  twoYrMeanCitedness?: number
+  hIndex?: number
+  isInDoaj?: boolean
+  sourceType?: string
+}
+
 export interface PaperRecord {
   ids: PaperIds
   title: string
@@ -30,6 +39,7 @@ export interface PaperRecord {
   /** Verbatim publication types from the source, not AI importance labels. */
   publicationTypes?: string[]
   isRetracted?: boolean
+  sourceQuality?: PaperSourceQuality
 }
 
 export class PaperSourceError extends Error {
@@ -110,17 +120,49 @@ function unionFields(a: string[], b: string[]): string[] {
   return result
 }
 
+function mergeIds(a: PaperIds, b: PaperIds): PaperIds {
+  const merged: PaperIds = {}
+  const keys = ["doi", "arxiv", "openalex", "s2", "pmid"] as const
+  for (const key of keys) {
+    const value = preferDefined(nonEmpty(a[key]), nonEmpty(b[key]))
+    if (value !== undefined) merged[key] = value
+  }
+  return merged
+}
+
+function mergeSourceQuality(
+  a: PaperSourceQuality | undefined,
+  b: PaperSourceQuality | undefined,
+): PaperSourceQuality | undefined {
+  if (!a && !b) return undefined
+  const isCore = preferDefined(a?.isCore, b?.isCore)
+  const twoYrMeanCitedness = maxDefined(a?.twoYrMeanCitedness, b?.twoYrMeanCitedness)
+  const hIndex = maxDefined(a?.hIndex, b?.hIndex)
+  const isInDoaj = preferDefined(a?.isInDoaj, b?.isInDoaj)
+  const sourceType = preferDefined(nonEmpty(a?.sourceType), nonEmpty(b?.sourceType))
+  const merged: PaperSourceQuality = {
+    ...(isCore !== undefined ? { isCore } : {}),
+    ...(twoYrMeanCitedness !== undefined ? { twoYrMeanCitedness } : {}),
+    ...(hIndex !== undefined ? { hIndex } : {}),
+    ...(isInDoaj !== undefined ? { isInDoaj } : {}),
+    ...(sourceType !== undefined ? { sourceType } : {}),
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined
+}
+
 /**
  * Merges two records believed to be the same paper from different sources.
- * ids are unioned (a's value wins on conflict); scalar fields prefer a
+ * ids are unioned (a's defined non-empty value wins on conflict; explicit
+ * undefined never overwrites a defined id); scalar fields prefer a
  * defined value over undefined (a wins if both are defined); abstract is
  * the longer of the two; citationCount is the max (undefined-safe); fields
  * are a deduped union preserving order; authors are whichever list is
  * longer; source is always a's.
  */
 export function mergeRecords(a: PaperRecord, b: PaperRecord): PaperRecord {
+  const sourceQuality = mergeSourceQuality(a.sourceQuality, b.sourceQuality)
   return {
-    ids: { ...b.ids, ...a.ids },
+    ids: mergeIds(a.ids, b.ids),
     title: preferDefined(a.title, b.title) as string,
     abstract: longerString(a.abstract, b.abstract),
     authors: a.authors.length >= b.authors.length ? a.authors : b.authors,
@@ -135,6 +177,7 @@ export function mergeRecords(a: PaperRecord, b: PaperRecord): PaperRecord {
     source: a.source,
     publicationTypes: [...new Set([...(a.publicationTypes ?? []), ...(b.publicationTypes ?? [])])],
     isRetracted: a.isRetracted || b.isRetracted || undefined,
+    ...(sourceQuality ? { sourceQuality } : {}),
   }
 }
 

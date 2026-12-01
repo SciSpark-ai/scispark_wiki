@@ -1,7 +1,6 @@
 import Graph from "graphology"
 import louvain from "graphology-communities-louvain"
 import type { Bundle } from "../vault/bundle"
-import { resolveLink } from "../vault/bundle"
 import type { WikiPage } from "../vault/types"
 
 /**
@@ -60,14 +59,56 @@ function typeAffinity(typeA: string, typeB: string): number {
 }
 
 /**
+ * Builds both bare-slug (final segment) and slash-qualified suffix indexes
+ * ONCE per bundle so resolving `related[]` entries in `neighborSets` is O(1)
+ * per link instead of rebuilding a suffix index per link via `resolveLink`.
+ * Semantics match `resolveLink` (`src/lib/vault/bundle.ts`) verbatim:
+ * alphabetically smallest matching page id wins ties.
+ */
+function buildRelatedLookup(pages: Map<string, WikiPage>): (slug: string) => string | null {
+  const bareIndex = new Map<string, string>()
+  const pathIndex = new Map<string, string>()
+
+  const sortedIds = [...pages.keys()].sort()
+  for (const id of sortedIds) {
+    const lastSlash = id.lastIndexOf("/")
+    const bare = lastSlash >= 0 ? id.slice(lastSlash + 1) : id
+    if (!bareIndex.has(bare)) bareIndex.set(bare, id)
+
+    // Path-qualified suffixes: matches `id === "wiki/" + slug || id.endsWith("/" + slug)`.
+    let slash = id.indexOf("/")
+    while (slash >= 0) {
+      const suffix = id.slice(slash + 1)
+      if (suffix.includes("/") && !pathIndex.has(suffix)) {
+        pathIndex.set(suffix, id)
+      }
+      slash = id.indexOf("/", slash + 1)
+    }
+  }
+
+  return (slug: string) => {
+    if (slug.includes("/")) {
+      const exactWiki = "wiki/" + slug
+      const fromPath = pathIndex.get(slug)
+      if (pages.has(exactWiki)) {
+        return fromPath && fromPath < exactWiki ? fromPath : exactWiki
+      }
+      return fromPath ?? null
+    }
+    return bareIndex.get(slug) ?? null
+  }
+}
+
+/**
  * Undirected wikilink+related[] adjacency for every page in the bundle.
  * `bundle.links` already captures body `[[wikilinks]]`; `related[]`
  * frontmatter entries are resolved the same way the bundle resolves body
- * wikilinks (bare-slug suffix matching via `resolveLink`) and folded into
- * the same adjacency. Both directions of a link collapse into one
- * undirected edge. Shared by `deriveKnowledgeGraph` below (wikilink signal
- * + Adamic-Adar neighbor sets) and reusable by later derivation modules
- * (e.g. timeline lane membership) that need the same notion of "linked".
+ * wikilinks (bare-slug & path-qualified suffix matching) using a single
+ * prebuilt index and folded into the same adjacency. Both directions of a
+ * link collapse into one undirected edge. Shared by `deriveKnowledgeGraph`
+ * below (wikilink signal + Adamic-Adar neighbor sets) and reusable by later
+ * derivation modules (e.g. timeline lane membership) that need the same
+ * notion of "linked".
  */
 export function neighborSets(bundle: Bundle): Map<string, Set<string>> {
   const neighbors = new Map<string, Set<string>>()
@@ -87,10 +128,11 @@ export function neighborSets(bundle: Bundle): Map<string, Set<string>> {
 
   for (const id of bundle.pages.keys()) ensure(id)
   for (const l of bundle.links) link(l.from, l.to)
+  const resolveRelated = buildRelatedLookup(bundle.pages)
   for (const page of bundle.pages.values()) {
     for (const slug of page.frontmatter.related ?? []) {
-      const target = resolveLink(bundle, slug)
-      if (target) link(page.id, target.id)
+      const targetId = resolveRelated(slug)
+      if (targetId) link(page.id, targetId)
     }
   }
   return neighbors

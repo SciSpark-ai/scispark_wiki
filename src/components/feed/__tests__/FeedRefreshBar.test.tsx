@@ -238,4 +238,30 @@ describe("FeedRefreshBar first-run initialization", () => {
     act(() => root.unmount())
     host.remove()
   })
+
+  it("forwards projectId to both resumeFeedRefresh and refreshFeed", async () => {
+    const { host, root } = mount()
+    await act(async () => root.render(<FeedRefreshBar onUpdated={vi.fn()} projectId="auditory-eeg" />))
+    await flushRefresh()
+    expect(resumeFeedRefreshMock).toHaveBeenCalledWith(
+      expect.any(Function),
+      fetch,
+      expect.any(AbortSignal),
+      "",
+      "auditory-eeg",
+    )
+
+    const button = host.querySelector("button") as HTMLButtonElement
+    await act(async () => { button.click() })
+    await flushRefresh()
+    expect(refreshFeedMock).toHaveBeenCalledWith(
+      expect.any(Function),
+      fetch,
+      expect.any(AbortSignal),
+      "auditory-eeg",
+    )
+
+    act(() => root.unmount())
+    host.remove()
+  })
 })

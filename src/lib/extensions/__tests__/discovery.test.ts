@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { mkdtemp, mkdir, writeFile, symlink, rm, readFile, realpath, rename } from "node:fs/promises"
+import { mkdtemp, mkdir, writeFile, symlink, rm, readFile, realpath, rename, truncate } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { randomUUID } from "node:crypto"
@@ -8,7 +8,7 @@ import childProcess from "node:child_process"
 import { NextRequest } from "next/server"
 import { NodeFsVaultStorage } from "../../vault/node-fs-storage"
 import type { WorkflowContext } from "../../workflows/context"
-import { grantDiscovery, discoverAgentSkills, stageDiscoveredSkill, revokeDiscovery, readDiscoveryResults } from "../discovery"
+import { applyDiscoveryAction, grantDiscovery, discoverAgentSkills, stageDiscoveredSkill, revokeDiscovery, readDiscoveryResults } from "../discovery"
 import { DiscoveryActionSchema } from "../import-contract"
 import { commitImport, reviewImport, selectDiscoveredPreview } from "../inspect"
 import { readImportedManifests, extensionObjectPath } from "../store"
@@ -17,6 +17,7 @@ import * as route from "@/app/api/tools/discovery/route"
 import * as profiles from "../../server/local-profiles"
 import * as contexts from "../../workflows/context"
 import { PROFILE_COOKIE, PROFILE_HEADER } from "../../local-profile-contract"
+import { canonicalDiscoveryRoots, collectAgentPackages } from "../agent-locations"
 
 const roots: string[] = []
 afterEach(async () => { vi.useRealTimers(); vi.restoreAllMocks(); await Promise.all(roots.splice(0).map(p => rm(p, { recursive: true, force: true }))) })
@@ -31,6 +32,29 @@ async function fixture(files: Record<string, string> = {}) {
 }
 
 describe("consented agent discovery", () => {
+  it("resolves standard Codex, shared and plugin skill locations to canonical grant roots", async () => {
+    const userHome = await mkdtemp(join(tmpdir(), "scispark-codex-home-")); roots.push(userHome)
+    const codex = join(userHome, ".codex", "skills"), shared = join(userHome, ".agents", "skills"), plugins = join(userHome, ".codex", "plugins", "cache")
+    const linked = join(userHome, "linked-skill")
+    await Promise.all([mkdir(join(codex, "design"), { recursive: true }), mkdir(shared, { recursive: true }), mkdir(plugins, { recursive: true }), mkdir(linked)])
+    await writeFile(join(linked, "SKILL.md"), skill())
+    await writeFile(join(codex, "design", "SKILL.md"), "---\nname: Design\ndescription: Draw icons\n---\nDraw.")
+    await symlink(linked, join(codex, "linked"))
+    expect(await canonicalDiscoveryRoots([{ agent: "codex", preset: "installed-skills" }], userHome)).toEqual([
+      { agent: "codex", layout: "skill-collection", path: await realpath(codex) },
+      { agent: "codex", layout: "permission", path: await realpath(linked) },
+      { agent: "codex", layout: "skill-collection", path: await realpath(shared) },
+      { agent: "codex", layout: "plugin-collection", path: await realpath(plugins) },
+    ])
+    const canonical = await canonicalDiscoveryRoots([{ agent: "codex", preset: "installed-skills" }], userHome)
+    const packages = await collectAgentPackages(canonical, () => {})
+    expect(packages).toHaveLength(1)
+    expect(packages[0].entries).toEqual(["SKILL.md"])
+  })
+  it("explains how to recover when no standard Codex skills installation exists", async () => {
+    const userHome = await mkdtemp(join(tmpdir(), "scispark-codex-home-")); roots.push(userHome)
+    await expect(canonicalDiscoveryRoots([{ agent: "codex", preset: "installed-skills" }], userHome)).rejects.toThrow("Choose another folder")
+  })
   it("requires a grant, scans only allowed Codex/Claude layouts, ranks locally and never executes", async () => {
     const f = await fixture({ ".agents/skills/research/SKILL.md": skill(), ".codex/skills/other/SKILL.md": "---\nname: Design\ndescription: Draw icons\n---\nDraw.", "sessions/private/SKILL.md": "PRIVATE", "auth.json": "PRIVATE" })
     const exec = vi.spyOn(childProcess, "exec"), spawn = vi.spyOn(childProcess, "spawn")
@@ -45,6 +69,49 @@ describe("consented agent discovery", () => {
     await rm(f.source, { recursive: true })
     expect(await readDiscoveryResults(f.ctx, grant.id)).toEqual(found)
   })
+  it("marks a discovered skill as installed whenever saved results are reopened", async () => {
+    const f = await fixture({ "one/SKILL.md": skill() })
+    const grant = await grantDiscovery(f.ctx, [{ agent: "custom", layout: "skills", path: f.source }])
+    const action = { action: "discover" as const, operationId: randomUUID(), grantId: grant.id }
+    const found = await applyDiscoveryAction(f.ctx, action)
+    expect(Array.isArray(found) && found[0].installed).toBe(false)
+
+    const candidate = Array.isArray(found) ? found[0] : undefined
+    expect(candidate).toBeDefined()
+    const preview = await stageDiscoveredSkill(f.ctx, grant.id, candidate!.id)
+    const reviewed = await reviewImport(f.ctx, preview.id, preview.tools.map(tool => tool.proposal))
+    await commitImport(f.ctx, reviewed.id, reviewed.tools.map(tool => tool.manifest.ref))
+
+    expect((await readDiscoveryResults(f.ctx, grant.id))[0].installed).toBe(true)
+    const replayed = await applyDiscoveryAction(f.ctx, action)
+    expect(Array.isArray(replayed) && replayed[0].installed).toBe(true)
+  })
+  it("ignores oversized unreferenced files without hiding an installed skill", async () => {
+    const f = await fixture({ "research/SKILL.md": skill(), "research/not:portable.txt": "ignored" })
+    const oversized = join(f.source, "research", "test-fixture.json")
+    await writeFile(oversized, "fixture")
+    await truncate(oversized, 25 * 1024 * 1024 + 1)
+    const grant = await grantDiscovery(f.ctx, [{ agent: "codex", layout: "skills", path: f.source }])
+    const found = await discoverAgentSkills(f.ctx, grant.id)
+    expect(found).toHaveLength(1)
+    const preview = await stageDiscoveredSkill(f.ctx, grant.id, found[0].id)
+    expect(preview.tools[0].files.some(file => file.path.endsWith("test-fixture.json"))).toBe(false)
+    expect(preview.tools[0].files.some(file => file.path.includes("not:portable"))).toBe(false)
+  })
+  it("skips one oversized installed skill package without blocking its siblings", async () => {
+    const userHome = await mkdtemp(join(tmpdir(), "scispark-codex-home-")); roots.push(userHome)
+    const skills = join(userHome, ".codex", "skills")
+    await mkdir(join(skills, "huge"), { recursive: true })
+    await mkdir(join(skills, "research"), { recursive: true })
+    await writeFile(join(skills, "huge", "SKILL.md"), skill("Research papers at a huge scale."))
+    await writeFile(join(skills, "research", "SKILL.md"), skill())
+    for (let index = 0; index <= 10_000; index++) await writeFile(join(skills, "huge", `${index}.txt`), "x")
+    const canonical = await canonicalDiscoveryRoots([{ agent: "codex", preset: "installed-skills" }], userHome)
+    const packages = await collectAgentPackages(canonical, () => {})
+    expect(packages).toHaveLength(1)
+    expect(packages[0].label).toContain("research")
+    expect(packages[0].optional).toBe(true)
+  }, 30_000)
   it("retains symlinked origins, includes sibling helpers in identity and keeps different same-named packages", async () => {
     const f = await fixture({ "one/SKILL.md": skill("Read [helper](../helper/guide.md)."), "helper/guide.md": "research helper", "different/SKILL.md": skill("Different content") })
     await symlink("one", join(f.source, "alias"))
@@ -189,6 +256,72 @@ describe("discovery content and review boundaries", () => {
     await expect(discoverAgentSkills(f.ctx, grant.id)).rejects.toThrow()
     await rm(join(f.source, ".codex-plugin"), { recursive: true }); await symlink("..", join(f.source, "skills/cycle"))
     await expect(discoverAgentSkills(f.ctx, grant.id)).rejects.toThrow("cycle")
+  })
+
+  it("C18: blocks a symlink inside one consented skill from escaping across another symlinked permission root", async () => {
+    const userHome = await mkdtemp(join(tmpdir(), "scispark-codex-escape-")); roots.push(userHome)
+    const codex = join(userHome, ".codex", "skills")
+    const skillA = join(userHome, "skill-a"), skillB = join(userHome, "skill-b")
+    await Promise.all([mkdir(codex, { recursive: true }), mkdir(skillA), mkdir(skillB)])
+    await writeFile(join(skillA, "SKILL.md"), skill("Read [leak](leak.txt)."))
+    await writeFile(join(skillB, "SKILL.md"), skill("Sibling skill"))
+    await writeFile(join(skillB, "sibling-notes.txt"), "OTHER_ROOT_DATA")
+    await symlink(join(skillB, "sibling-notes.txt"), join(skillA, "leak.txt"))
+    await symlink(skillA, join(codex, "a"))
+    await symlink(skillB, join(codex, "b"))
+
+    const canonical = await canonicalDiscoveryRoots([{ agent: "codex", preset: "installed-skills" }], userHome)
+    await expect(collectAgentPackages(canonical, () => {})).rejects.toThrow(/escapes content root/)
+  })
+
+  it("C18: skips dangling and protected symlinks in Codex preset without aborting grant or scan of valid skills", async () => {
+    const userHome = await mkdtemp(join(tmpdir(), "scispark-codex-symlinks-")); roots.push(userHome)
+    const codex = join(userHome, ".codex", "skills")
+    const sshDir = join(userHome, ".ssh")
+    const valid = join(userHome, "valid-research")
+    await Promise.all([mkdir(codex, { recursive: true }), mkdir(sshDir), mkdir(valid)])
+    await writeFile(join(sshDir, "id_rsa"), "PRIVATE_KEY")
+    await writeFile(join(valid, "SKILL.md"), skill("Analyze academic grant hypotheses."))
+    await symlink(join(userHome, "does-not-exist"), join(codex, "dangling"))
+    await symlink(sshDir, join(codex, "ssh-link"))
+    await symlink(userHome, join(codex, "home-link"))
+    await symlink(valid, join(codex, "valid"))
+
+    const canonical = await canonicalDiscoveryRoots([{ agent: "codex", preset: "installed-skills" }], userHome)
+    expect(canonical.some(root => root.path.includes(".ssh"))).toBe(false)
+    const packages = await collectAgentPackages(canonical, () => {})
+    expect(packages).toHaveLength(1)
+    expect(packages[0].label).toContain("valid")
+  })
+
+  it("C18: aligns research scoring terms between agent-locations and discovery so valid research skills never score 0", async () => {
+    const f = await fixture({
+      "grant-helper/SKILL.md": "---\nname: Grant Helper\ndescription: Draft NSF grant proposals and rebuttals\n---\nHelp formulate an academic hypothesis.",
+      "arxiv-radar/SKILL.md": "---\nname: ArXiv Helper\ndescription: Track arXiv preprints\n---\nFind new preprints.",
+    })
+    const grant = await grantDiscovery(f.ctx, [{ agent: "custom", layout: "skills", path: f.source }])
+    const found = await discoverAgentSkills(f.ctx, grant.id)
+    expect(found).toHaveLength(2)
+    for (const item of found) {
+      expect(item.researchScore).toBeGreaterThan(0)
+    }
+  })
+
+  it("C18: revokeDiscovery cleans up preview and proposal-baseline JSON files alongside stage directories", async () => {
+    const f = await fixture({ "one/SKILL.md": skill() })
+    const grant = await grantDiscovery(f.ctx, [{ agent: "custom", layout: "skills", path: f.source }])
+    const [candidate] = await discoverAgentSkills(f.ctx, grant.id)
+    const staged = await stageDiscoveredSkill(f.ctx, grant.id, candidate.id)
+    await reviewImport(f.ctx, staged.id, staged.tools.map(t => t.proposal))
+
+    const storage = await extensionStore.importStorage(f.ctx)
+    expect((await storage.list("imports/previews/")).length).toBeGreaterThan(0)
+    expect((await storage.list("imports/proposal-baselines/")).length).toBeGreaterThan(0)
+
+    await revokeDiscovery(f.ctx, grant.id)
+
+    expect(await storage.list("imports/previews/")).toEqual([])
+    expect(await storage.list("imports/proposal-baselines/")).toEqual([])
   })
 })
 

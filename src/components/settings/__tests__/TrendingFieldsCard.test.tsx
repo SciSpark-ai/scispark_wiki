@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import type { TrendingSettings } from "@/lib/trending/settings"
+import { shouldRederiveAnchors } from "@/lib/trending/anchors"
 import { canonicalAnchor } from "@/lib/trending/openalex-fields"
 
 ;(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -124,7 +125,32 @@ describe("TrendingFieldsCard", () => {
   it("preserves existing fields when only interests or cadence change", async () => {
     await mount()
     await fill('[aria-label="Interest 1"]', "Hearing"); await click("Daily"); await click("Save")
-    expect(saveMock).toHaveBeenCalledWith(settings({ fields: [{ slug: "hearing", label: "Hearing" }], cadence: "daily" }))
+    expect(saveMock).toHaveBeenCalledWith(
+      settings({ fields: [{ slug: "hearing", label: "Hearing" }], cadence: "daily", derivedFromFingerprint: "nlp" }),
+    )
+  })
+  it("preserves derivedFromFingerprint when editing interests on auto-selected anchors so Trending can re-derive", async () => {
+    await mount(
+      settings({
+        fields: [{ slug: "computer-science", label: "Computer Science" }],
+        anchors: [CS],
+        anchorsOverridden: false,
+        derivedFromFingerprint: "computer science",
+      }),
+    )
+    await fill('[aria-label="Interest 1"]', "Economics")
+    await click("Save")
+    const saved = saveMock.mock.calls[0][0] as TrendingSettings
+    expect(saved.anchorsOverridden).toBe(false)
+    expect(saved.derivedFromFingerprint).toBe("computer science")
+    expect(shouldRederiveAnchors(saved, ["Economics"])).toBe(true)
+
+    // Manually choosing a general field clears derivedFromFingerprint and marks anchorsOverridden.
+    await toggle("Neuroscience")
+    await click("Save")
+    const manualSaved = saveMock.mock.calls[1][0] as TrendingSettings
+    expect(manualSaved.anchorsOverridden).toBe(true)
+    expect(manualSaved.derivedFromFingerprint).toBeUndefined()
   })
   it("keeps selections after failed save", async () => {
     await mount(); saveMock.mockRejectedValueOnce(new Error("Temporary outage"))
@@ -167,7 +193,10 @@ describe("TrendingFieldsCard", () => {
     expect(saveMock.mock.calls[0][0].anchors).toEqual([expected])
     await click("Suggest from my interests")
     expect(button("Add Neuroscience").disabled).toBe(true)
-    await click("Include entire field"); await click("Save")
+    await click("Include entire field")
+    // Once cleared to [], the "Include entire field" button hides immediately.
+    expect(Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Include entire field")).toBeUndefined()
+    await click("Save")
     expect(saveMock.mock.calls[1][0].anchors).toEqual([{ ...NEURO, subfieldIds: [] }])
     await toggle("Cognitive Neuroscience")
     await click("Remove Neuroscience"); await toggle("Neuroscience"); await click("Save")
@@ -181,5 +210,39 @@ describe("TrendingFieldsCard", () => {
     expect(host.querySelectorAll('input[type="checkbox"]')).toHaveLength(26)
     await click("Daily"); await click("Save")
     expect(saveMock.mock.calls[0][0].anchors).toEqual([anchor])
+  })
+  it("dispatches scispark-trending-settings-changed when Save succeeds", async () => {
+    await mount()
+    const events: CustomEvent[] = []
+    const onChanged = (e: Event) => { events.push(e as CustomEvent) }
+    window.addEventListener("scispark-trending-settings-changed", onChanged)
+    try {
+      await toggle("Neuroscience")
+      await click("Save")
+      expect(events).toHaveLength(1)
+      expect(events[0].detail.anchors).toEqual([CS, NEURO])
+    } finally {
+      window.removeEventListener("scispark-trending-settings-changed", onChanged)
+    }
+  })
+  it("preserves surviving DOM nodes and moves focus cleanly when removing a middle interest", async () => {
+    await mount(
+      settings({
+        fields: [
+          { slug: "alpha", label: "Alpha" },
+          { slug: "beta", label: "Beta" },
+          { slug: "gamma", label: "Gamma" },
+        ],
+      }),
+    )
+    const firstInput = host.querySelector<HTMLInputElement>('[aria-label="Interest 1"]')!
+    const thirdInput = host.querySelector<HTMLInputElement>('[aria-label="Interest 3"]')!
+    await click("Remove interest 2")
+    const remaining = host.querySelectorAll<HTMLInputElement>('input[type="text"]')
+    expect(remaining).toHaveLength(2)
+    expect(remaining[0]).toBe(firstInput)
+    expect(remaining[1]).toBe(thirdInput)
+    expect(remaining[1].value).toBe("Gamma")
+    expect(document.activeElement).toBe(thirdInput)
   })
 })

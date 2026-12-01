@@ -31,17 +31,36 @@ export async function actOnToolRunRemote(id: string, input: RunActionInput, fetc
 }
 class ObservationTransportError extends Error {}
 
-function delay(signal: AbortSignal): Promise<void> {
+export const ACTIVE_POLL_DELAY_MS = 750
+export const IDLE_POLL_DELAY_MS = 5_000
+const ACTIVE_POLL_STATUSES = new Set<ToolRunDto["status"]>(["queued", "running"])
+const TERMINAL_RUN_STATUSES = new Set<ToolRunDto["status"]>(["completed", "failed", "cancelled"])
+
+function pollDelayMs(run: ToolRunDto): number {
+  if (run.cancelRequested || ACTIVE_POLL_STATUSES.has(run.status) || TERMINAL_RUN_STATUSES.has(run.status)) {
+    return ACTIVE_POLL_DELAY_MS
+  }
+  return IDLE_POLL_DELAY_MS
+}
+
+function delay(signal: AbortSignal, ms: number, wake?: EventTarget): Promise<void> {
   return new Promise(resolve => {
-    const finish = () => { clearTimeout(timer); signal.removeEventListener("abort", finish); resolve() }
-    const timer = setTimeout(finish, 750)
-    signal.addEventListener("abort", finish, { once: true }); if (signal.aborted) finish()
+    const finish = () => {
+      clearTimeout(timer)
+      signal.removeEventListener("abort", finish)
+      wake?.removeEventListener("wake", finish)
+      resolve()
+    }
+    const timer = setTimeout(finish, ms)
+    signal.addEventListener("abort", finish, { once: true })
+    wake?.addEventListener("wake", finish, { once: true })
+    if (signal.aborted) finish()
   })
 }
 /** Consumes finite replay batches, then polls with the last delivered cursor.
  * Aborting detaches only this observer; cancel/resume are explicit actions. The
  * skill readNdjson result/progress envelope is intentionally not a RunEvent. */
-export async function watchToolRunRemote(id: string, onEvent: (event: RunEvent) => void | Promise<void>, signal: AbortSignal, after = 0, fetchFn: typeof fetch = fetch, onSnapshot?: (run: ToolRunDto) => void): Promise<void> {
+export async function watchToolRunRemote(id: string, onEvent: (event: RunEvent) => void | Promise<void>, signal: AbortSignal, after = 0, fetchFn: typeof fetch = fetch, onSnapshot?: (run: ToolRunDto) => void, wake?: EventTarget): Promise<void> {
   const path = runPath(id)
   let cursor = z.number().int().nonnegative().safe().parse(after)
   const transport: typeof fetch = async (url, init) => {
@@ -89,12 +108,12 @@ export async function watchToolRunRemote(id: string, onEvent: (event: RunEvent) 
       onSnapshot?.(run)
       // A terminal transition can land between event replay and snapshot. Drain
       // that durable cursor before stopping, including the terminal text flush.
-      if (["completed", "failed", "cancelled"].includes(run.status) && cursor >= run.eventCursor) return
-      await delay(signal)
+      if (TERMINAL_RUN_STATUSES.has(run.status) && cursor >= run.eventCursor) return
+      await delay(signal, pollDelayMs(run), wake)
     } catch (error) {
       if (signal.aborted) return
       if (!(error instanceof ObservationTransportError)) throw error
-      await delay(signal)
+      await delay(signal, ACTIVE_POLL_DELAY_MS, wake)
     }
   }
 }

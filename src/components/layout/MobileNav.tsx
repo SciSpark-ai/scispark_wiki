@@ -1,15 +1,21 @@
 "use client";
 
 import { Menu } from "lucide-react";
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useUIStore } from "@/stores/ui-store";
 import { Sidebar } from "./Sidebar";
 import { ThemeToggle } from "./ThemeToggle";
 import { BrandLogo } from "@/components/brand/BrandLogo";
 import { useModalFocus } from "@/components/ui/useModalFocus";
 
+const DRAWER_CLOSE_MS = 300;
+
 export function MobileNav() {
   const { sidebarOpen, setSidebarOpen } = useUIStore();
+  const [renderSidebar, setRenderSidebar] = useState(sidebarOpen);
+  if (sidebarOpen && !renderSidebar) {
+    setRenderSidebar(true);
+  }
   const panel = useRef<HTMLDivElement>(null);
   const close = useCallback(() => setSidebarOpen(false), [setSidebarOpen]);
   useModalFocus(panel, sidebarOpen, close);
@@ -21,6 +27,16 @@ export function MobileNav() {
     desktop.addEventListener("change", dismissOnDesktop);
     return () => desktop.removeEventListener("change", dismissOnDesktop);
   }, [close]);
+
+  useEffect(() => {
+    if (sidebarOpen || !renderSidebar) return;
+    const reducedMotion = typeof window.matchMedia === "function"
+      && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const timer = window.setTimeout(() => setRenderSidebar(false), reducedMotion ? 0 : DRAWER_CLOSE_MS);
+    return () => window.clearTimeout(timer);
+  }, [sidebarOpen, renderSidebar]);
+
+  const drawerVisible = sidebarOpen || renderSidebar;
 
   return (
     <>
@@ -39,8 +55,9 @@ export function MobileNav() {
         <ThemeToggle />
       </div>
 
-      {/* Slide-over sidebar: kept mounted so open and close both transition;
-          `inert` keeps the closed drawer out of the tab order and screen readers. */}
+      {/* Slide-over sidebar: keeps content visible and mounted until the slide-out
+          transition completes; `inert` immediately removes a closing/closed drawer
+          from the tab order and screen readers. */}
       <div
         ref={panel}
         role="dialog"
@@ -48,14 +65,21 @@ export function MobileNav() {
         aria-modal={sidebarOpen ? true : undefined}
         tabIndex={-1}
         inert={!sidebarOpen}
-        className={`lg:hidden fixed inset-0 z-50 ${sidebarOpen ? "visible" : "invisible"}`}
+        className={`lg:hidden fixed inset-0 z-50 ${drawerVisible ? "visible" : "invisible"} ${sidebarOpen ? "pointer-events-auto" : "pointer-events-none"}`}
       >
         <div
           onClick={close}
-          className={`absolute inset-0 bg-espresso/30 backdrop-blur-sm transition-opacity duration-200 ${sidebarOpen ? "opacity-100" : "opacity-0"}`}
+          className={`absolute inset-0 bg-espresso/30 backdrop-blur-sm transition-opacity duration-200 motion-reduce:transition-none ${sidebarOpen ? "opacity-100" : "opacity-0"}`}
         />
-        <div className={`relative h-full w-[240px] transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${sidebarOpen ? "translate-x-0" : "-translate-x-full"}`}>
-          {sidebarOpen && <Sidebar onNavigate={close} />}
+        <div
+          onTransitionEnd={(event) => {
+            if (!sidebarOpen && event.target === event.currentTarget && event.propertyName === "transform") {
+              setRenderSidebar(false);
+            }
+          }}
+          className={`relative h-full w-[240px] transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${sidebarOpen ? "translate-x-0" : "-translate-x-full"}`}
+        >
+          {renderSidebar && <Sidebar onNavigate={close} />}
         </div>
       </div>
     </>

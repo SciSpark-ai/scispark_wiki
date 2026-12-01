@@ -13,13 +13,13 @@ const LEFT_PADDING = 60
 const RIGHT_PADDING = 40
 const BOTTOM_PADDING = 20
 
-const PAPER_COLOR = "#f97316" // orange
-const EDGE_COLOR = "rgba(43, 24, 10, 0.35)" // espresso @ 35%
-const EDGE_HIGHLIGHT_COLOR = "#2b180a" // espresso, solid
+const PAPER_COLOR = "var(--accent)" // orange
+const EDGE_COLOR = "var(--text-muted)"
+const EDGE_HIGHLIGHT_COLOR = "var(--text-primary)"
 const NODE_DIM_OPACITY = 0.25
 const EDGE_DIM_OPACITY = 0.08
 const EDGE_DEFAULT_OPACITY = 0.55
-const SELECTED_RING_COLOR = "var(--color-orange)"
+const SELECTED_RING_COLOR = "var(--text-primary)"
 const SELECTED_RADIUS = NODE_RADIUS + 2
 const SELECTED_LIST_ITEM_CLASS = "bg-orange/10 border-l-2 border-l-orange"
 
@@ -192,7 +192,13 @@ export default function CitationFlowView({
               </div>
             ) : (
               <div className="border border-border-warm rounded-card bg-light-surface overflow-x-auto">
-                <svg width={width} height={height} role="img" aria-label="Citation flow">
+                <svg
+                  width={width}
+                  height={height}
+                  role="img"
+                  aria-label="Citation flow"
+                  onClick={() => onSelect?.(null)}
+                >
                   <defs>
                     <marker
                       id={arrowMarkerId}
@@ -257,13 +263,16 @@ export default function CitationFlowView({
                         r={isSelected ? SELECTED_RADIUS : NODE_RADIUS}
                         fill={PAPER_COLOR}
                         stroke={isSelected ? SELECTED_RING_COLOR : "none"}
-                        strokeWidth={isSelected ? 2 : 0}
+                        strokeWidth={isSelected ? 2.5 : 0}
                         data-selected={isSelected ? "true" : undefined}
                         opacity={nodeOpacity(paper.id)}
                         className="cursor-pointer"
                         onMouseEnter={() => setHovered({ kind: "node", id: paper.id })}
                         onMouseLeave={() => setHovered(null)}
-                        onClick={() => selectPaper(paper.id)}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          selectPaper(paper.id)
+                        }}
                       >
                         <title>{`${displayTitle(String(paper.title ?? ""))}${paper.year > 0 ? ` (${paper.year})` : ""}`}</title>
                       </circle>

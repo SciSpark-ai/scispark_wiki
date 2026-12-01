@@ -78,10 +78,16 @@ async function registerConfiguredVault(storage: NodeFsVaultStorage, env: NodeJS.
 async function displayProfile(profile: LocalProfile): Promise<LocalProfile> {
   try {
     const research = await getUserProfile(new NodeFsVaultStorage(profile.vaultPath))
-    return { ...profile, name: research.name }
+    const name = research.name.trim()
+    return name ? { ...profile, name } : profile
   } catch (error) {
-    if (error instanceof UserProfileNotFoundError) return profile
-    throw error
+    if (!(error instanceof UserProfileNotFoundError)) {
+      console.warn(
+        `[local-profiles] Falling back to registry metadata for profile "${profile.id}":`,
+        error instanceof Error ? error.message : String(error),
+      )
+    }
+    return profile
   }
 }
 

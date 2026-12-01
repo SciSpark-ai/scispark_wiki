@@ -1,5 +1,11 @@
 import { describe, it, expect, vi } from "vitest"
-import { deriveAnchorDisciplines, MAX_ANCHORS } from "../anchors"
+import {
+  deriveAnchorDisciplines,
+  interestsFingerprint,
+  matchCatalogFields,
+  MAX_ANCHORS,
+  shouldRederiveAnchors,
+} from "../anchors"
 
 const WINDOW = { fromDate: "2026-07-06", toDate: "2026-07-19" }
 
@@ -76,5 +82,94 @@ describe("deriveAnchorDisciplines", () => {
     const fieldGroupFn = vi.fn(async () => [])
     expect(await deriveAnchorDisciplines([], fieldGroupFn, WINDOW)).toEqual([])
     expect(fieldGroupFn).not.toHaveBeenCalled()
+  })
+
+  it("directly matches explicit non-CS OpenAlex fields, subfields, and CJK discipline names without defaulting to CS", async () => {
+    const fieldGroupFn = vi.fn(async () => [{ key: "https://openalex.org/fields/17", label: "Computer Science", count: 99999 }])
+
+    const out = await deriveAnchorDisciplines(["Neuroscience", "Economics", "Physics"], fieldGroupFn, WINDOW)
+    expect(fieldGroupFn).not.toHaveBeenCalled()
+    expect(out.map((a) => a.label)).toEqual([
+      "Economics, Econometrics and Finance",
+      "Neuroscience",
+      "Physics and Astronomy",
+    ])
+
+    const cjk = await deriveAnchorDisciplines(["神经科学", "临床医学"], fieldGroupFn, WINDOW)
+    expect(fieldGroupFn).not.toHaveBeenCalled()
+    expect(cjk.map((a) => a.label)).toEqual(["Medicine", "Neuroscience"])
+  })
+
+  it("recognizes compound non-CS phrases (e.g. AI in Medicine, Molecular Biology) without CS swallowing them", async () => {
+    const fieldGroupFn = vi.fn(async () => [{ key: "https://openalex.org/fields/17", label: "Computer Science", count: 99999 }])
+    const out = await deriveAnchorDisciplines(["AI for Medicine", "Molecular Biology"], fieldGroupFn, WINDOW)
+    expect(fieldGroupFn).not.toHaveBeenCalled()
+    expect(out.map((a) => a.label)).toEqual([
+      "Biochemistry, Genetics and Molecular Biology",
+      "Medicine",
+    ])
+  })
+
+  it("promotes strong secondary fields (>= 30% of top count) when multiple free-text labels collapse into a single broad field", async () => {
+    const fieldGroupFn = vi.fn(async (q: { query: string }) => {
+      if (q.query === "AI diagnostics") {
+        return [
+          { key: "https://openalex.org/fields/17", label: "Computer Science", count: 1000 },
+          { key: "https://openalex.org/fields/27", label: "Medicine", count: 420 }, // 42% >= 30%
+          { key: "https://openalex.org/fields/22", label: "Engineering", count: 100 }, // 10% < 30%
+        ]
+      }
+      return [
+        { key: "https://openalex.org/fields/17", label: "Computer Science", count: 800 },
+        { key: "https://openalex.org/fields/30", label: "Pharmacology, Toxicology and Pharmaceutics", count: 320 }, // 40% >= 30%
+      ]
+    })
+
+    const out = await deriveAnchorDisciplines(["AI diagnostics", "AI drug screening"], fieldGroupFn, WINDOW)
+    expect(out.map((a) => a.label)).toEqual([
+      "Computer Science",
+      "Medicine",
+      "Pharmacology, Toxicology and Pharmaceutics",
+    ])
+  })
+
+  it("does not promote weak secondary fields (< 30%) when multiple labels genuinely belong to one field", async () => {
+    const fieldGroupFn = vi.fn(async () => [
+      { key: "https://openalex.org/fields/17", label: "Computer Science", count: 1000 },
+      { key: "https://openalex.org/fields/22", label: "Engineering", count: 150 }, // 15% < 30%
+    ])
+
+    const out = await deriveAnchorDisciplines(["compilers", "type systems"], fieldGroupFn, WINDOW)
+    expect(out.map((a) => a.label)).toEqual(["Computer Science"])
+  })
+})
+
+describe("matchCatalogFields", () => {
+  it("matches explicit disciplines and subfields without misclassifying narrow free-text interests", () => {
+    expect(matchCatalogFields("Biology").map((f) => f.label)).toEqual(["Agricultural and Biological Sciences"])
+    expect(matchCatalogFields("Psychology").map((f) => f.label)).toEqual(["Psychology"])
+    expect(matchCatalogFields("Cognitive Neuroscience").map((f) => f.label)).toEqual(["Neuroscience"])
+    expect(matchCatalogFields("auditory attention decoding")).toEqual([])
+    expect(matchCatalogFields("hearing")).toEqual([])
+  })
+})
+
+describe("interestsFingerprint & shouldRederiveAnchors", () => {
+  const CS = { id: "https://openalex.org/fields/17", label: "Computer Science" }
+
+  it("normalizes order, case, and whitespace in interestsFingerprint", () => {
+    expect(interestsFingerprint(["  Neuroscience ", "biology"])).toBe(interestsFingerprint(["Biology", "neuroscience"]))
+    expect(interestsFingerprint(["神经科学", "医学"])).toBe(interestsFingerprint(["医学", "神经科学"]))
+  })
+
+  it("re-derives when non-overridden interests change, but never when anchorsOverridden is true", () => {
+    const autoSettings = {
+      anchors: [CS],
+      anchorsOverridden: false,
+      derivedFromFingerprint: interestsFingerprint(["Machine Learning"]),
+    }
+    expect(shouldRederiveAnchors(autoSettings, ["Machine Learning"])).toBe(false)
+    expect(shouldRederiveAnchors(autoSettings, ["Neuroscience", "Psychology"])).toBe(true)
+    expect(shouldRederiveAnchors({ ...autoSettings, anchorsOverridden: true }, ["Neuroscience"])).toBe(false)
   })
 })

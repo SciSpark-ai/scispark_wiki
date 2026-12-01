@@ -245,11 +245,24 @@ it("does not guess an unmatched uncertain workflow ticket's checkpoint", async (
 })
 it.each(["live", "cancelling"])("blocks fresh native admission while terminal owner's %s fence remains", async fence => {
   const f = workflowFixture(), reviewId = `review_${"d".repeat(32)}`
-  await writeRun(f.ctx, { ...f.run, status: "cancelled", nativeRunRef: { kind: "deep-review", id: reviewId } })
+  await writeRun(f.ctx, { ...f.run, status: fence === "live" ? "running" : "cancelled", nativeRunRef: { kind: "deep-review", id: reviewId } })
   const { readWorkflowJournal } = await import("../journal"), { assertNativeReviewAdmission } = await import("../review-ownership"), { withVaultExclusive } = await import("../../vault/exclusive")
+  const liveLease = fence === "live" ? (await claimRunLease(f.ctx, f.run.id))! : null
   const journal = await readWorkflowJournal(f.ctx, f.run.id)
-  if (fence === "live") journal.lease = { id: randomUUID(), processId: randomUUID(), pid: process.pid, expiresAt: 0 }
+  journal.status = "cancelled"
+  if (liveLease) journal.lease = liveLease
   else journal.cancelRequested = randomUUID()
   await f.ctx.storage.write(`.scispark/tool-runs/${f.run.id}/journal.json`, JSON.stringify(journal))
   await expect(withVaultExclusive(f.ctx.storage, "workflow-coordinator", () => assertNativeReviewAdmission(f.ctx, reviewId))).rejects.toThrow(/owning workflow/)
+})
+it.each(["expired", "reused-pid"])("does not deadlock native admission on a %s lease", async kind => {
+  const f = workflowFixture(), reviewId = `review_${"e".repeat(32)}`
+  await writeRun(f.ctx, { ...f.run, status: "cancelled", nativeRunRef: { kind: "deep-review", id: reviewId } })
+  const { readWorkflowJournal, LEASE_MILLISECONDS } = await import("../journal"), { assertNativeReviewAdmission } = await import("../review-ownership"), { withVaultExclusive } = await import("../../vault/exclusive")
+  const journal = await readWorkflowJournal(f.ctx, f.run.id)
+  journal.lease = kind === "expired"
+    ? { id: randomUUID(), processId: randomUUID(), pid: process.pid, expiresAt: Date.now() - 1 }
+    : { id: randomUUID(), processId: randomUUID(), pid: process.pid, expiresAt: Date.now() + LEASE_MILLISECONDS }
+  await f.ctx.storage.write(`.scispark/tool-runs/${f.run.id}/journal.json`, JSON.stringify(journal))
+  await expect(withVaultExclusive(f.ctx.storage, "workflow-coordinator", () => assertNativeReviewAdmission(f.ctx, reviewId))).resolves.toBeUndefined()
 })

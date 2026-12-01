@@ -12,7 +12,7 @@ export async function POST(request: Request) {
   if (rejection) return Response.json({ error: rejection }, { status: 403 })
   const parsed = z.object({ engine: LocalEngineSchema }).strict().safeParse(await request.json().catch(() => null))
   if (!parsed.success) return Response.json({ error: "Choose Codex or Claude Code." }, { status: 400 })
-  const status = await localEngineStatus(parsed.data.engine)
+  const status = await localEngineStatus(parsed.data.engine, { fresh: true })
   if (status.engine === "codex" && status.state === "ready") {
     try { status.models = await codexModels(true) }
     catch { status.modelsError = "Could not load available models from this Codex CLI. Check the connection again." }

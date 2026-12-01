@@ -628,4 +628,99 @@ describe("runSkill", () => {
     const records = await meter.recordsForDay("2026-07-12")
     expect(records).toHaveLength(1)
   })
+
+  it("runs concurrent external API skills in parallel without holding ai-spend across HTTP calls", async () => {
+    const storage = new MemoryVaultStorage()
+    let inFlight = 0
+    let maxInFlight = 0
+    let releaseFirst!: () => void
+    let markBothStarted!: () => void
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve })
+    const bothStarted = new Promise<void>((resolve) => { markBothStarted = resolve })
+
+    const makeDelayedProvider = (label: string) => ({
+      id: "anthropic" as const,
+      complete: async () => {
+        inFlight += 1
+        maxInFlight = Math.max(maxInFlight, inFlight)
+        if (inFlight === 2) {
+          markBothStarted()
+          releaseFirst()
+        } else {
+          await firstGate
+        }
+        inFlight -= 1
+        return result({ text: label })
+      },
+    })
+
+    const skill = defineSkill<string, string>({
+      name: "concurrent-api-skill",
+      version: "1.0.0",
+      async run(ctx, input) {
+        return (await ctx.llm("fast", { messages: [{ role: "user", content: input }] })).text
+      },
+    })
+
+    const runsPromise = Promise.all([
+      runSkill({
+        skill,
+        input: "one",
+        storage,
+        settings: settingsWithKeys(),
+        providerOverride: { fast: makeDelayedProvider("first") },
+        now: NOW,
+      }),
+      runSkill({
+        skill,
+        input: "two",
+        storage,
+        settings: settingsWithKeys(),
+        providerOverride: { fast: makeDelayedProvider("second") },
+        now: NOW,
+      }),
+    ])
+
+    await bothStarted
+    const [runA, runB] = await runsPromise
+    expect(maxInFlight).toBe(2)
+    expect(runA.status).toBe("ok")
+    expect(runB.status).toBe("ok")
+    const meter = new Meter(storage, NOW)
+    expect(await meter.recordsForDay("2026-07-12")).toHaveLength(2)
+  })
+
+  it("enforces dailyBudgetUsd across concurrent in-flight API skills via projected holds", async () => {
+    const storage = new MemoryVaultStorage()
+    // strong tier claude-opus-4-8 with default maxTokens 1024 projects to $0.0256/call.
+    // A $0.04 budget allows 1 concurrent call ($0.0256 <= $0.04) but must block a 2nd ($0.0512 > $0.04).
+    const settings = settingsWithKeys({ dailyBudgetUsd: 0.04 })
+    let releaseFirst!: () => void
+    const gate = new Promise<void>((resolve) => { releaseFirst = resolve })
+    let calls = 0
+    const slowProvider = {
+      id: "anthropic" as const,
+      complete: async () => {
+        calls += 1
+        await gate
+        return result({ model: "claude-opus-4-8", usage: { inputTokens: 100, outputTokens: 100 } })
+      },
+    }
+    const skill = defineSkill<void, string>({
+      name: "concurrent-budget-skill",
+      version: "1.0.0",
+      async run(ctx) {
+        return (await ctx.llm("strong", { messages: [{ role: "user", content: "hi" }] })).text
+      },
+    })
+
+    const first = runSkill({ skill, input: undefined, storage, settings, providerOverride: { strong: slowProvider }, now: NOW })
+    const second = runSkill({ skill, input: undefined, storage, settings, providerOverride: { strong: slowProvider }, now: NOW })
+    const secondRun = await second
+    releaseFirst()
+    const firstRun = await first
+
+    expect([firstRun.status, secondRun.status].sort()).toEqual(["budget_exceeded", "ok"])
+    expect(calls).toBe(1)
+  })
 })

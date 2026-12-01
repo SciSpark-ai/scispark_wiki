@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest"
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest"
 import { MemoryVaultStorage } from "../../vault/memory-storage"
 import { setServerVaultForTests } from "../vault"
 // readNdjson is imported from skill-route.ts's re-export here (not from
@@ -194,5 +194,57 @@ describe("ndjsonSkillRoute + readNdjson", () => {
     expect(getSkillTestOverrides().searchFn).toBe(fakeSearchFn)
     setSkillTestOverrides()
     expect(getSkillTestOverrides()).toEqual({})
+  })
+
+  it("readNdjson surfaces JSON { error } on non-OK HTTP responses instead of misreading as NDJSON", async () => {
+    const res = Response.json({ error: "Open a local profile to access its vault" }, { status: 401 })
+    const seen: unknown[] = []
+    await expect(readNdjson(res, (e) => seen.push(e))).rejects.toThrow("Open a local profile to access its vault")
+    expect(seen).toEqual([])
+  })
+
+  it("readNdjson falls back to HTTP status / statusText on non-OK non-JSON responses", async () => {
+    const res = new Response("Upstream failed", { status: 502, statusText: "Bad Gateway" })
+    await expect(readNdjson(res, () => undefined)).rejects.toThrow("502 Bad Gateway")
+
+    const emptyRes = new Response(null, { status: 403 })
+    await expect(readNdjson(emptyRes, () => undefined)).rejects.toThrow("403")
+  })
+
+  it("readNdjson flushes TextDecoder at EOF for split multi-byte UTF-8 and trailing lines without newline", async () => {
+    const decodeSpy = vi.spyOn(TextDecoder.prototype, "decode")
+    try {
+      const fullBytes = new TextEncoder().encode('{"type":"result","payload":{"text":"café 中 🎉"}}')
+      // Split directly inside a 4-byte UTF-8 emoji sequence and omit any trailing newline.
+      const emojiStart = fullBytes.findIndex((b) => b === 0xf0)
+      expect(emojiStart).toBeGreaterThan(0)
+      const chunk1 = fullBytes.slice(0, emojiStart + 2)
+      const chunk2 = fullBytes.slice(emojiStart + 2)
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(chunk1)
+          controller.enqueue(chunk2)
+          controller.close()
+        },
+      })
+      const result = await readNdjson(new Response(stream, { status: 200 }), () => undefined)
+      expect(result).toEqual({ text: "café 中 🎉" })
+      // The final call must flush the decoder without `{ stream: true }`.
+      expect(decodeSpy.mock.calls.at(-1)).toEqual([])
+    } finally {
+      decodeSpy.mockRestore()
+    }
+
+    // Trailing incomplete UTF-8 sequence right at EOF is flushed (not silently dropped).
+    const validLine = new TextEncoder().encode('{"type":"result","payload":true}\n')
+    const trailingIncompleteUtf8 = new Uint8Array([0xe4, 0xb8])
+    const truncatedStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(validLine)
+        controller.enqueue(trailingIncompleteUtf8)
+        controller.close()
+      },
+    })
+    await expect(readNdjson(new Response(truncatedStream, { status: 200 }), () => undefined)).rejects.toThrow()
   })
 })

@@ -10,7 +10,7 @@ import { writeProfileTools } from "../../extensions/store"
 import { DEFAULT_SETTINGS, loadSettings, saveSettings } from "../../llm/settings"
 import { Meter, checkBudget } from "../../llm/metering"
 import type { LLMProvider } from "../../llm/types"
-import { resolveRunModel, settingsForRunModel } from "../model"
+import { captureCatalogPrice, resolveRunModel, settingsForRunModel } from "../model"
 import { claimAttemptDispatch, extendAllowance, getRunUsage, reserveAttempt, settleAttempt } from "../usage"
 import { currentRunAttemptScope, withRunAttemptScope, withWorkflowAttempt, completeWorkflowModel } from "../attempt-scope"
 import { readRun, writeRun } from "../store"
@@ -49,6 +49,21 @@ describe("captured workflow model", () => {
     await expect(settingsForRunModel(ctx, { ...run.model, tierModels: { ...run.model.tierModels, strong: { ...run.model.tierModels.strong, baseUrl: "https://unsupported.invalid" } } })).rejects.toThrow(/endpoint/)
     await saveSettings(ctx.storage, { ...DEFAULT_SETTINGS, tierModels: { fast: { provider: "openai", model: "fixture" }, strong: { provider: "openai", model: "fixture" } }, baseUrls: { openai: "https://secret:password@fixture.invalid/v1" } })
     await expect(resolveRunModel(ctx, tool.ref)).rejects.toThrow()
+  })
+  it("captures catalog prices for built-in presets while leaving proxies and OpenRouter unpriced", () => {
+    for (const selection of [
+      { provider: "openai" as const, model: "gpt-4o" },
+      { provider: "openai" as const, model: "gpt-4o-mini" },
+      { provider: "anthropic" as const, model: "claude-3-5-haiku" },
+      { provider: "anthropic" as const, model: "claude-3.5-haiku" },
+      { provider: "anthropic" as const, model: "claude-sonnet-4-5" },
+      { provider: "google" as const, model: "gemini-2.0-flash" },
+      { provider: "google" as const, model: "gemini-2.5-pro" },
+    ]) {
+      expect(captureCatalogPrice(selection)).toBeDefined()
+    }
+    expect(captureCatalogPrice({ provider: "openrouter", model: "anthropic/claude-3.5-haiku" })).toBeUndefined()
+    expect(captureCatalogPrice({ provider: "openai", model: "gpt-4o", baseUrl: "https://proxy.invalid/v1" })).toBeUndefined()
   })
   it("captures CLI models and refuses provider switching through tier overrides", async () => {
     const { ctx, tool } = workflowFixture()

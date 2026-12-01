@@ -11,7 +11,7 @@ import { deriveAuthorNetwork, type AuthorNetwork } from "@/lib/viz/authors"
 import type { CitationRef } from "@/lib/papers/citations-core"
 import type { Bundle } from "@/lib/vault/bundle"
 import { VizTabs, type VizTab } from "./VizTabs"
-import { FilterBar } from "./FilterBar"
+import { FilterBar, type VizProjectOption } from "./FilterBar"
 import TimelineView from "./TimelineView"
 import CitationFlowView, { type CitationPaper } from "./CitationFlowView"
 import AuthorNetworkView from "./AuthorNetworkView"
@@ -31,6 +31,12 @@ interface VizWorkspaceProps {
   onFetchCitations: () => void
   onRecompute: () => void
   busy: boolean
+  /** Optional list of user projects for scoping the workspace to a research direction. */
+  projects?: VizProjectOption[]
+  /** Initial / URL-synced project filter (e.g. from `/viz?project=<id>`). */
+  initialProjectId?: string | null
+  /** Notified whenever the selected project filter changes via FilterBar or Clear filters. */
+  onProjectChange?: (projectId: string | null) => void
   /** Test-only seed for the initial filters state (defaults to
    * `EMPTY_FILTERS`); production callers never pass this. */
   initialFilters?: VizFilters
@@ -54,11 +60,47 @@ export default function VizWorkspace({
   onFetchCitations,
   onRecompute,
   busy,
+  projects,
+  initialProjectId,
+  onProjectChange,
   initialFilters,
   initialSelectedId,
 }: VizWorkspaceProps) {
+  const normalizedUrlProjectId =
+    typeof initialProjectId === "string" && initialProjectId.trim().length > 0
+      ? initialProjectId.trim()
+      : null
   const [lens, setLens] = useState<VizTab>("graph")
-  const [filters, setFilters] = useState<VizFilters>(initialFilters ?? EMPTY_FILTERS)
+  const [filters, setFilters] = useState<VizFilters>(() => {
+    const base = initialFilters ?? EMPTY_FILTERS
+    if (normalizedUrlProjectId !== null && !(typeof base.projectId === "string" && base.projectId.trim().length > 0)) {
+      return { ...base, projectId: normalizedUrlProjectId }
+    }
+    return base
+  })
+  const [prevUrlProjectId, setPrevUrlProjectId] = useState(normalizedUrlProjectId)
+  if (normalizedUrlProjectId !== prevUrlProjectId) {
+    setPrevUrlProjectId(normalizedUrlProjectId)
+    setFilters((current) => ({ ...current, projectId: normalizedUrlProjectId }))
+  }
+
+  const handleFiltersChange = useCallback(
+    (next: VizFilters) => {
+      const prevPid =
+        typeof filters.projectId === "string" && filters.projectId.trim().length > 0
+          ? filters.projectId.trim()
+          : null
+      const nextPid =
+        typeof next.projectId === "string" && next.projectId.trim().length > 0
+          ? next.projectId.trim()
+          : null
+      setFilters(next)
+      if (prevPid !== nextPid) {
+        onProjectChange?.(nextPid)
+      }
+    },
+    [filters.projectId, onProjectChange],
+  )
   // One selection shared across all four lenses (Task 8 wired the graph
   // lens via GraphView's onSelectNode; Task 10 wired Timeline/CitationFlow/
   // AuthorNetwork the same way) so switching lenses never drops the current
@@ -80,24 +122,34 @@ export default function VizWorkspace({
   // (not a re-filter) whenever `filters` is EMPTY_FILTERS.
   const filtered = useMemo(() => (bundle ? filterBundle(bundle, filters) : null), [bundle, filters])
 
-  // "vault is genuinely empty" vs. "filters excluded everything" are both
-  // just page-count checks — deriveKnowledgeGraph always emits exactly one
-  // node per bundle page (graph.ts), so bundle.pages.size /
-  // filtered.pages.size already ARE the node counts. No need to run the
-  // (Louvain-including) graph derivation a second time just to detect that;
-  // it runs once, below, over `filtered`.
-  const graph = useMemo<KnowledgeGraph | null>(() => (filtered ? deriveKnowledgeGraph(filtered) : null), [filtered])
-  const timeline = useMemo<Timeline | null>(() => (filtered ? deriveTimeline(filtered) : null), [filtered])
+  // Inspector only ever renders once `selectedId` resolves to a page in the
+  // FILTERED bundle — a node hidden by the current filters (or a stale
+  // selection left over from before a filter change) simply hides the panel
+  // rather than showing stale/out-of-scope data.
+  const selectedPage = selectedId && filtered ? (filtered.pages.get(selectedId) ?? null) : null
+
+  // Lazily derive ONLY the active lens on every bundle/filter change instead
+  // of running all four derivations eagerly. `graph` also computes when the
+  // Inspector is open on another lens so its Connected list stays populated.
+  const needsGraph = filtered !== null && (lens === "graph" || selectedPage !== null)
+  const graph = useMemo<KnowledgeGraph | null>(
+    () => (needsGraph && filtered ? deriveKnowledgeGraph(filtered) : null),
+    [needsGraph, filtered],
+  )
+  const timeline = useMemo<Timeline | null>(
+    () => (lens === "timeline" && filtered ? deriveTimeline(filtered) : null),
+    [lens, filtered],
+  )
   const citationFlow = useMemo<CitationFlow | null>(
-    () => (filtered && refsByPageId ? deriveCitationFlow(filtered, refsByPageId) : null),
-    [filtered, refsByPageId],
+    () => (lens === "citations" && filtered && refsByPageId ? deriveCitationFlow(filtered, refsByPageId) : null),
+    [lens, filtered, refsByPageId],
   )
   const authorNetwork = useMemo<AuthorNetwork | null>(
-    () => (filtered ? deriveAuthorNetwork(filtered) : null),
-    [filtered],
+    () => (lens === "authors" && filtered ? deriveAuthorNetwork(filtered) : null),
+    [lens, filtered],
   )
   const citationPapers = useMemo<CitationPaper[]>(() => {
-    if (!filtered) return []
+    if (lens !== "citations" || !filtered) return []
     return [...filtered.pages.values()]
       .filter((p) => p.frontmatter.type === "paper")
       .map((p) => ({
@@ -105,16 +157,11 @@ export default function VizWorkspace({
         title: p.frontmatter.title,
         year: pageYear(p) ?? 0,
       }))
-  }, [filtered])
+  }, [lens, filtered])
 
   const isEmptyVault = bundle !== null && bundle.pages.size === 0
   const isFilteredEmpty = !isEmptyVault && filtered !== null && filtered.pages.size === 0
 
-  // Inspector only ever renders once `selectedId` resolves to a page in the
-  // FILTERED bundle — a node hidden by the current filters (or a stale
-  // selection left over from before a filter change) simply hides the panel
-  // rather than showing stale/out-of-scope data.
-  const selectedPage = selectedId && filtered ? (filtered.pages.get(selectedId) ?? null) : null
   const neighbors = useMemo(() => {
     if (!graph || !selectedId) return []
     const ids = new Set<string>()
@@ -143,7 +190,7 @@ export default function VizWorkspace({
       >
         <VizTabs active={lens} onChange={setLens} />
         <div className="flex flex-wrap items-center gap-3">
-          <FilterBar options={options} filters={filters} onChange={setFilters} />
+          <FilterBar options={options} filters={filters} onChange={handleFiltersChange} projects={projects} />
           <button
             type="button"
             onClick={onRecompute}
@@ -176,11 +223,11 @@ export default function VizWorkspace({
             <div className="border border-border-warm rounded-card px-5 py-6 bg-light-surface max-w-xl">
               <h2 className="font-heading text-[18px] text-espresso tracking-heading-card">No pages match these filters</h2>
               <p className="mt-2 text-[13px] text-muted-text tracking-body">
-                Try widening your type, tag, or year selection.
+                Try widening your direction, type, tag, or year selection.
               </p>
               <button
                 type="button"
-                onClick={() => setFilters(EMPTY_FILTERS)}
+                onClick={() => handleFiltersChange(EMPTY_FILTERS)}
                 className="mt-3 text-[13px] text-accent-ink hover:text-accent-ink-hover font-medium"
               >
                 Clear filters

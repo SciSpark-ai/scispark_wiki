@@ -80,4 +80,34 @@ describe("self-links", () => {
     expect(b.links).toEqual([])
     expect(backlinks(b, "wiki/concepts/self")).toEqual([])
   })
+
+  it("uses batch readPrefix when available instead of N+1 list/read calls", async () => {
+    let listCalls = 0
+    let readCalls = 0
+    let readPrefixCalls = 0
+    const batchStorage = {
+      async read() { readCalls++; return null },
+      async write() {},
+      async readBinary() { return null },
+      async writeBinary() {},
+      async delete() {},
+      async list() { listCalls++; return [] },
+      async readPrefix(prefix: string, options?: { ext?: string }) {
+        readPrefixCalls++
+        expect(prefix).toBe("wiki/")
+        expect(options).toEqual({ ext: ".md" })
+        return [
+          { path: "wiki/concepts/a.md", content: serializeDocument(fm("concept", "A"), "Body A.") },
+          { path: "wiki/concepts/b.md", content: serializeDocument(fm("concept", "B"), "Links [[a]].") },
+        ]
+      },
+    }
+
+    const b = await loadBundle(batchStorage)
+    expect(readPrefixCalls).toBe(1)
+    expect(listCalls).toBe(0)
+    expect(readCalls).toBe(0)
+    expect([...b.pages.keys()].sort()).toEqual(["wiki/concepts/a", "wiki/concepts/b"])
+    expect(b.links).toEqual([{ from: "wiki/concepts/b", to: "wiki/concepts/a" }])
+  })
 })

@@ -134,7 +134,6 @@ async function executeInvocation(ctx: WorkflowContext, root: ToolRun, skill: str
   if (skill === "idea-spark" || skill === "find-papers") {
     const tier = skill === "find-papers" ? "fast" : "strong"
     try {
-      if (root.model.engine === "api" && !root.model.scopedPrices?.[tier]) throw new Error("Captured pricing unavailable")
       const provider = overrides.providerOverride?.[tier] ?? buildProvider(await settingsForRunModel(ctx, root.model, tier), tier); await provider.preflight?.(root.model.tierModels[tier].model) }
     catch {
       await io.emit({ type: "error", code: "waiting_for_setup", message: "Connect the captured AI model in Settings before continuing." })

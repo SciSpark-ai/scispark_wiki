@@ -2,6 +2,7 @@
 
 import Link from "next/link"
 import type { Bundle } from "@/lib/vault/bundle"
+import { displayTitle } from "@/lib/papers/title"
 import { formatGroundingCount } from "@/lib/spark/ui-format"
 import { wikiHref } from "@/lib/wiki/href"
 
@@ -35,7 +36,7 @@ export function IdeaGallery({ bundle }: IdeaGalleryProps) {
             className="block border border-border-warm rounded-card px-3 py-2 bg-light-surface hover:bg-card-surface/50 transition-colors"
           >
             <div className="font-heading text-[15px] text-espresso tracking-heading-card truncate">
-              {page.frontmatter.title}
+              {displayTitle(String(page.frontmatter.title ?? ""))}
             </div>
             <div className="mt-1.5 flex flex-wrap gap-1.5">
               {status && (

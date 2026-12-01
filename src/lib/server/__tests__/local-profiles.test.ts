@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { mkdtemp, rm, readFile, realpath } from "node:fs/promises"
+import { mkdtemp, mkdir, rm, readFile, realpath, symlink } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { NodeFsVaultStorage } from "../../vault/node-fs-storage"
@@ -148,5 +148,46 @@ describe("local profiles", () => {
     await revokeProfileSession(session.token, env)
     expect((await proxy(request("GET", b.id))).status).toBe(401)
     expect((await proxy(request("PUT", b.id))).status).toBe(401)
+  })
+
+  it("canonicalizes getDefaultServerVault() via realpath so symlinked/aliased roots match profile.vaultPath", async () => {
+    const targetVault = join(dir, "real-vault")
+    const aliasVault = join(dir, "alias-vault")
+    await mkdir(targetVault, { recursive: true })
+    await symlink(targetVault, aliasVault)
+    vi.stubEnv("SCISPARK_VAULT", aliasVault)
+
+    const defaultVault = await getDefaultServerVault()
+    const [profile] = await listLocalProfiles({ ...env, SCISPARK_VAULT: aliasVault })
+    const sessionVault = await openServerVault(profile.vaultPath)
+
+    expect(defaultVault).toBe(sessionVault)
+    expect(defaultVault.coordinationKey).toBe(`node-fs:${await realpath(targetVault)}`)
+    expect(defaultVault.coordinationKey).toBe(`node-fs:${profile.vaultPath}`)
+  })
+
+  it("falls back to registry metadata when a single profile has a corrupt/unreadable profile.md", async () => {
+    const [first] = await listLocalProfiles(env)
+    const second = await createLocalProfile("Grace", env)
+    await createUserProfile(new NodeFsVaultStorage(second.vaultPath), {
+      name: "Grace Hopper",
+      role: "Researcher",
+      fields: "Compilers",
+      topics: "Systems",
+      feedPrefs: "Methods",
+    })
+    // Corrupt the first profile's profile.md by replacing the path with a directory (causes EISDIR on read).
+    await mkdir(join(first.vaultPath, "profile.md"), { recursive: true })
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+
+    const listed = await listLocalProfiles(env)
+    expect(listed).toHaveLength(2)
+    expect(listed.find((p) => p.id === first.id)?.name).toBe(first.name)
+    expect(listed.find((p) => p.id === second.id)?.name).toBe("Grace Hopper")
+    expect(warnSpy).toHaveBeenCalled()
+
+    // Creating another profile still succeeds without being locked out by the corrupt profile.
+    const third = await createLocalProfile("Alan", env)
+    expect(third.name).toBe("Alan")
   })
 })

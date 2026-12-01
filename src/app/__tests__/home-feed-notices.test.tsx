@@ -8,9 +8,20 @@ import { useUserStore } from "@/stores/user-store"
 
 ;(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 const { load } = vi.hoisted(() => ({ load: vi.fn() }))
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ replace: vi.fn(), push: vi.fn() }),
+  useSearchParams: () => new URLSearchParams(),
+}))
 vi.mock("@/lib/vault/get-vault", () => ({ getOpenVault: async () => new MemoryVaultStorage() }))
-vi.mock("@/lib/usermodel/pages", () => ({ isOnboarded: async () => true }))
-vi.mock("@/lib/skills/feed-cache", () => ({ loadFeed: load }))
+vi.mock("@/lib/usermodel/pages", () => ({
+  isOnboarded: async () => true,
+  readUserModel: async () => ({ profile: null, interests: null, feedback: null }),
+}))
+vi.mock("@/lib/skills/feed-cache", () => ({
+  loadFeed: load,
+  isValidFeedProjectId: (id: string) => /^[a-z0-9](?:[a-z0-9-]{0,79})$/.test(id),
+}))
+vi.mock("@/lib/projects/client", () => ({ listProjectsRemote: async () => [] }))
 vi.mock("@/lib/vault/bundle", () => ({ loadBundle: async () => ({ pages: new Map() }) }))
 vi.mock("@/lib/recommendation/client", () => ({ loadRecommendationFeedback: async () => ({ entries: [], warning: null }) }))
 vi.mock("@/components/companion/useCompanion", () => ({ useCompanion: () => {} }))

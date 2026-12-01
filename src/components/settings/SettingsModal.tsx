@@ -1,6 +1,7 @@
 "use client"
 
-import { useMemo, useRef } from "react"
+import { useEffect, useMemo, useRef } from "react"
+import { usePathname } from "next/navigation"
 import { useUIStore } from "@/stores/ui-store"
 import { ConnectAiCard } from "./ConnectAiCard"
 import { CompanionCard } from "./CompanionCard"
@@ -31,12 +32,24 @@ export default function SettingsModal() {
   const section = useUIStore((s) => s.settingsModalSection)
   const close = useUIStore((s) => s.closeSettingsModal)
   const open = useUIStore((s) => s.openSettingsModal)
+  const pathname = usePathname()
 
   const active = useMemo(() => SECTIONS.find((s) => s.id === section) ?? SECTIONS[0], [section])
   const dialogRef = useRef<HTMLDivElement>(null)
+  const prevPathnameRef = useRef(pathname)
   const isOpen = section !== null
 
   useModalFocus(dialogRef, isOpen, close, settingsReturnFocus)
+
+  useEffect(() => {
+    const prev = prevPathnameRef.current
+    prevPathnameRef.current = pathname
+    if (prev === pathname) return
+    // `/settings` redirects immediately to `/` right after opening the modal
+    // (see src/app/settings/page.tsx); don't close on that handoff redirect.
+    if (prev === "/settings" && pathname === "/") return
+    if (section !== null) close()
+  }, [pathname, section, close])
 
   if (section === null) return null
 
@@ -55,12 +68,13 @@ export default function SettingsModal() {
         tabIndex={-1}
         className="flex h-[min(640px,90vh)] w-[min(880px,95vw)] flex-col overflow-hidden rounded-card border border-border-warm bg-page-bg shadow-xl sm:flex-row"
       >
-        <nav className="flex shrink-0 gap-1 overflow-x-auto border-b border-border-warm bg-light-surface p-3 sm:block sm:w-52 sm:border-b-0 sm:border-r">
+        <nav aria-label="Settings sections" className="flex shrink-0 gap-1 overflow-x-auto border-b border-border-warm bg-light-surface p-3 sm:block sm:w-52 sm:border-b-0 sm:border-r">
           <div className="hidden px-2 pb-2 text-[11px] uppercase tracking-wide text-muted-text sm:block">Settings</div>
           {SECTIONS.map((s) => (
             <button
               key={s.id}
               type="button"
+              aria-current={s.id === active.id ? "page" : undefined}
               onClick={() => open(s.id)}
               className={cn(
                 "block shrink-0 rounded-btn px-3 py-2 text-left text-[13px] sm:w-full",

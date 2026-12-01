@@ -9,20 +9,39 @@ export interface Bundle {
   errors: Array<{ path: string; message: string; kind: "parse" | "ambiguity" }>
 }
 
+type BatchReadableStorage = VaultStorage & {
+  readPrefix?: (
+    prefix: string,
+    options?: { ext?: string },
+  ) => Promise<Array<{ path: string; content: string }>>
+}
+
 export async function loadBundle(storage: VaultStorage): Promise<Bundle> {
   const pages = new Map<string, WikiPage>()
   const errors: Bundle["errors"] = []
 
-  for (const path of await storage.list("wiki/")) {
-    if (!path.endsWith(".md")) continue
-    const raw = await storage.read(path)
-    if (raw === null) continue
+  const addFile = (path: string, raw: string) => {
+    if (!path.endsWith(".md")) return
     try {
       const { frontmatter, body } = parseDocument(raw)
       const id = path.slice(0, -3)
       pages.set(id, { id, path, frontmatter, body })
     } catch (e) {
       errors.push({ path, message: (e as Error).message, kind: "parse" })
+    }
+  }
+
+  const batchStorage = storage as BatchReadableStorage
+  if (typeof batchStorage.readPrefix === "function") {
+    for (const file of await batchStorage.readPrefix("wiki/", { ext: ".md" })) {
+      addFile(file.path, file.content)
+    }
+  } else {
+    for (const path of await storage.list("wiki/")) {
+      if (!path.endsWith(".md")) continue
+      const raw = await storage.read(path)
+      if (raw === null) continue
+      addFile(path, raw)
     }
   }
 

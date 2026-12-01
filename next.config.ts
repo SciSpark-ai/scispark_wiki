@@ -8,6 +8,11 @@ const nextConfig: NextConfig = {
     "/api/skills/chat": ["./scripts/review-pdf-worker.mjs", "./node_modules/pdfjs-dist/**", "./node_modules/@napi-rs/canvas*/**"],
     "/api/skills/digest": ["./scripts/review-pdf-worker.mjs", "./node_modules/pdfjs-dist/**", "./node_modules/@napi-rs/canvas*/**"],
   },
+  // Raise the proxy body buffer ceiling above the 10 MB default so large PDF
+  // uploads routed through src/proxy.ts to /api/vault/file are not truncated.
+  experimental: {
+    proxyClientMaxBodySize: "50mb",
+  },
   // The local app is also the human-test preview. Do not cover its controls
   // with the development badge; compile/runtime error overlays remain enabled.
   devIndicators: false,

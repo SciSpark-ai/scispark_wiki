@@ -11,6 +11,8 @@ import {inspectPackage} from "../inspect"
 import {randomUUID} from "node:crypto"
 import {workflowFixture} from "../../workflows/__tests__/fixtures"
 import {askChat} from "../../chat/orchestrator"
+import {saveSession} from "../../chat/session"
+import * as runStore from "../../workflows/store"
 import {chooseTool} from "../choice-store"
 import {validateInputSchema} from "../inspect"
 import * as retained from "../store"
@@ -52,4 +54,24 @@ it.each(["direct","named","chooser"])("binds plain SKILL and both curated contra
   expect(start.mock.calls[0][1].input).toEqual(imported===graph.opencite?{query:question,limit:10,fullText:false}:{question})
   vi.restoreAllMocks()
  }
+})
+
+it.each([false, true])("allows a new tool during discussion instead of treating every 'continue' as the old run (manual=%s)", async manual => {
+ const {ctx,run}=workflowFixture(), first=NATIVE_TOOL_MANIFESTS.find(t=>t.ref.skillId==="find-papers")!, next=NATIVE_TOOL_MANIFESTS.find(t=>t.ref.skillId==="deep-review")!
+ const tools=[first,next].map(manifest=>({...manifest,enabled:true,installed:true,pinned:false,readiness:{status:"ready" as const,reasons:[]},connectionRequirements:[]}))
+ vi.spyOn(library,"listToolLibrary").mockResolvedValue({tools,catalog:[],discoveryDismissed:false})
+ const classify=vi.spyOn(classifier,"classifyToolIntent").mockResolvedValue({kind:"tools",toolIds:[1]})
+ const sessionId="chat_switch_intent", previous={...run,sessionId,tool:first.ref}
+ vi.spyOn(runStore,"readRun").mockResolvedValue(previous)
+ const start=vi.spyOn(coordinator,"startRun").mockImplementation(async(_ctx,input)=>({...run,...input,id:randomUUID(),allowance:run.allowance}))
+ await saveSession(ctx.storage,{id:sessionId,title:"Speech evidence",createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),messages:[
+  {role:"user",content:"Find speech studies"},
+  {role:"assistant",content:"The paper search is saved.",blocks:[{type:"tool-run",runId:previous.id,tool:first.ref}]},
+ ]})
+ const question=manual?"Continue":"Continue with a literature review of these studies"
+ const result=await askChat(ctx.storage,{workflowContext:ctx,input:{sessionId,question,readSourcesOnly:false,operationId:randomUUID(),...(manual?{explicitTool:next.ref}:{})}})
+ expect(result.message.blocks?.[0]).toMatchObject({type:"tool-run",tool:next.ref})
+ expect(start).toHaveBeenCalledTimes(1)
+ if(manual) expect(classify).not.toHaveBeenCalled()
+ else expect(classify).toHaveBeenCalledWith(ctx,expect.objectContaining({question,conversation:expect.stringContaining("Find speech studies")}),expect.any(Array))
 })

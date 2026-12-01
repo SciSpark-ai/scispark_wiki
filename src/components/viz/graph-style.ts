@@ -64,3 +64,36 @@ export function communityColor(community: number, palette: string[]): string {
   const idx = ((community % palette.length) + palette.length) % palette.length
   return palette[idx]
 }
+
+/**
+ * Pure focus-dimming check for GraphView's Sigma `nodeReducer`. Guards
+ * `hasNode(focus)` BEFORE `areNeighbors(focus, node)` so filtering out a
+ * previously selected or hovered node never throws graphology's
+ * `NotFoundGraphError` and never dims surviving nodes against a missing focus.
+ */
+export function isNodeDimmed(
+  node: string,
+  hovered: string | null,
+  selected: string | null,
+  hasNode: (id: string) => boolean,
+  areNeighbors: (a: string, b: string) => boolean,
+): boolean {
+  if (selected === node) return false
+  const focus = hovered ?? selected
+  if (focus === null || focus === node || !hasNode(focus)) return false
+  return !areNeighbors(focus, node)
+}
+
+/**
+ * Resolves the active focus node id for GraphView's Sigma `edgeReducer`,
+ * returning `null` when the hovered/selected id no longer exists in the
+ * filtered graph.
+ */
+export function activeGraphFocus(
+  hovered: string | null,
+  selected: string | null,
+  hasNode: (id: string) => boolean,
+): string | null {
+  const focus = hovered ?? selected
+  return focus !== null && hasNode(focus) ? focus : null
+}

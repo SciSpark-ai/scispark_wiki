@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { createSourceFetch, withSourceDeadline } from "../source-requests"
+import { createSourceFetch, MAX_COOLDOWN_MS, resetSourceFetchForTests, withSourceDeadline } from "../source-requests"
 import { searchPubmed } from "../pubmed"
 import { searchS2 } from "../s2"
 import { fetchReferences } from "../citations-core"
@@ -7,15 +7,17 @@ import { MemoryVaultStorage } from "../../vault/memory-storage"
 import { setServerVaultForTests } from "../../server/vault"
 import { saveS2Key, testS2Connection } from "../../server/paper-source-settings"
 
-beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(0) })
-afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); setServerVaultForTests(null) })
+beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(0); resetSourceFetchForTests() })
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); setServerVaultForTests(null); resetSourceFetchForTests() })
 
 describe("source HTTP pacing", () => {
-  it("uses the shared production transport when adapters receive no override", async () => {
-    const requests: { source: string; at: number }[] = []
-    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (input) => {
+  it("uses the shared production transport and partitions keyed S2 from anonymous S2", async () => {
+    const requests: { source: string; keyed: boolean; at: number }[] = []
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (input, init) => {
       const source = new URL(String(input)).hostname.includes("semanticscholar") ? "s2" : "pubmed"
-      requests.push({ source, at: Date.now() })
+      const headers = init?.headers as Record<string, string> | undefined
+      const keyed = Boolean(headers?.["x-api-key"])
+      requests.push({ source, keyed, at: Date.now() })
       return Response.json(source === "s2" ? { data: [] } : { esearchresult: { idlist: [] } })
     }))
     const work = Promise.all([
@@ -30,8 +32,67 @@ describe("source HTTP pacing", () => {
     ])
     await vi.runAllTimersAsync()
     await work
-    expect(requests.filter((r) => r.source === "s2").map((r) => r.at)).toEqual([0, 1000, 2000, 3000])
+    expect(requests.filter((r) => r.source === "s2" && !r.keyed).map((r) => r.at)).toEqual([0, 1000, 2000])
+    expect(requests.filter((r) => r.source === "s2" && r.keyed).map((r) => r.at)).toEqual([0])
     expect(requests.filter((r) => r.source === "pubmed").map((r) => r.at)).toEqual([0, 350])
+  })
+
+  it("isolates anonymous S2 429 cooldowns from keyed S2 requests and Test Connection", async () => {
+    const starts: { keyed: boolean; at: number }[] = []
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (_input, init) => {
+      const headers = init?.headers as Record<string, string> | undefined
+      const keyed = Boolean(headers?.["x-api-key"])
+      starts.push({ keyed, at: Date.now() })
+      if (!keyed) return new Response(null, { status: 429, headers: { "Retry-After": "120" } })
+      return Response.json({ data: [] })
+    }))
+
+    const anonReq = searchS2({ query: "anon" }).catch(() => "rate-limited")
+    // Allow anonymous request to issue and trigger 429 cooldown.
+    await Promise.resolve()
+    const storage = new MemoryVaultStorage()
+    setServerVaultForTests(storage)
+    await saveS2Key(storage, "live-s2-key")
+    const testOutcome = await testS2Connection()
+    expect(testOutcome.outcome).toBe("ok")
+    expect(starts.filter((s) => s.keyed).map((s) => s.at)).toEqual([0])
+
+    await vi.runAllTimersAsync()
+    expect(await anonReq).toBe("rate-limited")
+  })
+
+  it("caps Retry-After cooldown at MAX_COOLDOWN_MS for both numeric and HTTP-date headers", async () => {
+    const numericStarts: number[] = []
+    const numericRaw = vi.fn<typeof fetch>(async () => {
+      numericStarts.push(Date.now())
+      if (numericStarts.length === 1) return new Response(null, { status: 429, headers: { "Retry-After": "300" } })
+      return Response.json({ data: [] })
+    })
+    const t1 = createSourceFetch("s2", numericRaw)
+    const r1 = t1("https://example.test/a")
+    await vi.advanceTimersByTimeAsync(MAX_COOLDOWN_MS - 1)
+    expect(numericStarts).toEqual([0])
+    await vi.advanceTimersByTimeAsync(1)
+    expect((await r1).ok).toBe(true)
+    expect(numericStarts).toEqual([0, MAX_COOLDOWN_MS])
+
+    const dateStarts: number[] = []
+    const dateRaw = vi.fn<typeof fetch>(async () => {
+      dateStarts.push(Date.now())
+      if (dateStarts.length === 1) {
+        return new Response(null, {
+          status: 429,
+          headers: { "Retry-After": new Date(Date.now() + 120_000).toUTCString() },
+        })
+      }
+      return Response.json({ data: [] })
+    })
+    const t2 = createSourceFetch("s2", dateRaw)
+    const startAt = Date.now()
+    const r2 = t2("https://example.test/b")
+    await vi.advanceTimersByTimeAsync(MAX_COOLDOWN_MS)
+    expect((await r2).ok).toBe(true)
+    expect(dateStarts).toEqual([startAt, startAt + MAX_COOLDOWN_MS])
   })
   it("spaces Semantic Scholar starts and shares one transport across searches", async () => {
     const times: number[] = []

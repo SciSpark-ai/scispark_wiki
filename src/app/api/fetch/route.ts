@@ -3,7 +3,7 @@ import { handleFetchRelay } from "@/lib/server/fetch-relay"
 
 export async function GET(req: NextRequest) {
   const url = req.nextUrl.searchParams.get("url")
-  const forwardedFor = req.headers.get("x-forwarded-for") ?? ""
-  const clientKey = forwardedFor.split(",")[0]?.trim() || "local"
-  return handleFetchRelay(url, clientKey)
+  // Loopback-only server: ignore client-spoofable X-Forwarded-For so callers
+  // cannot rotate headers to bypass the local relay rate limit.
+  return handleFetchRelay(url, "local")
 }

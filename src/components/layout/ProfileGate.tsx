@@ -95,6 +95,11 @@ export function ProfileGate({ children }: { children: React.ReactNode }) {
       controller.abort()
       window.location.replace("/")
     }
+    const reloadCurrent = () => {
+      setStatus("loading")
+      controller.abort()
+      window.location.reload()
+    }
     const check = async () => {
       const data = await json<{ profile: LocalProfile | null }>(await transport("/api/local-profiles/session", { cache: "no-store", signal: controller.signal }))
       return data.profile
@@ -113,11 +118,16 @@ export function ProfileGate({ children }: { children: React.ReactNode }) {
     }).catch(() => { if (!controller.signal.aborted) setStatus("error") })
     const changed = (event: StorageEvent) => { if (event.key === PROFILE_CHANGED_KEY) reload() }
     const focused = () => {
-      void check().then((profile) => { if ((profile?.id ?? null) !== current) reload() }).catch(() => {
-        if (!controller.signal.aborted) setStatus("error")
+      if (current === null) return
+      void check().then((profile) => {
+        if (controller.signal.aborted || current === null) return
+        if ((profile?.id ?? null) !== current) reload()
+      }).catch(() => {
+        // Preserve the open shell and in-flight user work on transient focus
+        // revalidation errors; only a definitive profile change/logout redirects.
       })
     }
-    const restored = (event: PageTransitionEvent) => { if (event.persisted) reload() }
+    const restored = (event: PageTransitionEvent) => { if (event.persisted) reloadCurrent() }
     window.addEventListener("storage", changed)
     window.addEventListener("focus", focused)
     window.addEventListener("pageshow", restored)

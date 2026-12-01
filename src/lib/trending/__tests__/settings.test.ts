@@ -3,6 +3,7 @@ import { MemoryVaultStorage } from "../../vault/memory-storage"
 import {
   loadTrendingSettings,
   saveTrendingSettings,
+  saveDerivedAnchors,
   normalizeTrendingSettings,
   DEFAULT_TRENDING_SETTINGS,
 } from "../settings"
@@ -159,5 +160,42 @@ describe("trending settings", () => {
       anchors: [],
       anchorsOverridden: false,
     })
+  })
+
+  it("persists derivedFromFingerprint on auto-derived settings, strips it on manual override, and allows fingerprint-driven re-derivation", async () => {
+    const storage = new MemoryVaultStorage()
+    const CS = { id: "https://openalex.org/fields/17", label: "Computer Science" }
+    const NEURO = { id: "https://openalex.org/fields/28", label: "Neuroscience" }
+
+    await saveDerivedAnchors(storage, [CS], "machine learning")
+    expect(await loadTrendingSettings(storage)).toEqual({
+      fields: [],
+      cadence: "weekly",
+      anchors: [CS],
+      anchorsOverridden: false,
+      derivedFromFingerprint: "machine learning",
+    })
+
+    // A new fingerprint updates non-overridden derived anchors
+    await saveDerivedAnchors(storage, [NEURO], "neuroscience")
+    expect(await loadTrendingSettings(storage)).toEqual({
+      fields: [],
+      cadence: "weekly",
+      anchors: [NEURO],
+      anchorsOverridden: false,
+      derivedFromFingerprint: "neuroscience",
+    })
+
+    // Manual override strips derivedFromFingerprint and prevents future saveDerivedAnchors overwrites
+    await saveTrendingSettings(storage, {
+      fields: [],
+      cadence: "weekly",
+      anchors: [CS],
+      anchorsOverridden: true,
+      derivedFromFingerprint: "stale",
+    })
+    const manual = await loadTrendingSettings(storage)
+    expect(manual.derivedFromFingerprint).toBeUndefined()
+    expect(await saveDerivedAnchors(storage, [NEURO], "other")).toEqual([CS])
   })
 })

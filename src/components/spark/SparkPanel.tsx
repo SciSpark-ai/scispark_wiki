@@ -2,7 +2,7 @@
 
 import { formatCost } from "@/lib/llm/pricing"
 
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { observeSkillJob } from "@/lib/skills/job-client"
 import type { QuickSparkResult } from "@/lib/spark/quick"
 import type { DeepSparkResult } from "@/lib/spark/deep"
@@ -22,8 +22,17 @@ type QuickState =
   | { status: "done"; seeds: Seed[]; costUsd: number | null }
   | { status: "error"; message: string }
 
+interface PendingDeepRun {
+  direction: string
+  clusterPageIds?: string[]
+  seed?: Seed
+  seedIndex?: number
+}
+
 type DeepRunState =
   | { status: "idle" }
+  | { status: "estimating"; seedIndex?: number }
+  | { status: "confirming"; costUsd: number | null; request: PendingDeepRun; seedIndex?: number }
   | { status: "running"; phase: string | null; seedIndex?: number }
   | { status: "done"; outcome: DeepSparkOutcome; costUsd: number | null; seedIndex?: number }
   | { status: "error"; message: string; seedIndex?: number }
@@ -53,8 +62,12 @@ export function SparkPanel({ clusterPageIds, onIdeaSaved }: SparkPanelProps) {
   const [seedUi, setSeedUi] = useState<Record<number, SeedSaveState>>({})
   const [deepState, setDeepState] = useState<DeepRunState>({ status: "idle" })
   const startedHere = useRef(false)
+  const deepLockRef = useRef(false)
+  const confirmRunningRef = useRef(false)
   const onSaved = useRef(onIdeaSaved)
-  onSaved.current = onIdeaSaved
+  useEffect(() => {
+    onSaved.current = onIdeaSaved
+  }, [onIdeaSaved])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -79,28 +92,56 @@ export function SparkPanel({ clusterPageIds, onIdeaSaved }: SparkPanelProps) {
   }, [])
 
   const quickBusy = quickState.status === "loading"
-  const deepBusy = deepState.status === "running"
+  const deepBusy =
+    deepState.status === "estimating" ||
+    deepState.status === "confirming" ||
+    deepState.status === "running"
   const canRun = direction.trim().length > 0 && !quickBusy && !deepBusy
+
+  const cancelDeep = useCallback(() => {
+    deepLockRef.current = false
+    confirmRunningRef.current = false
+    setDeepState({ status: "idle" })
+  }, [])
+
+  useEffect(() => {
+    if (deepState.status !== "confirming") return
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") cancelDeep()
+    }
+    window.addEventListener("keydown", handleKeyDown)
+    return () => window.removeEventListener("keydown", handleKeyDown)
+  }, [deepState.status, cancelDeep])
 
   /** Ensures `seed` has a saved idea page, reusing an already-saved one for
    * this index — returns its bare wiki id (no ".md"). Shared by the explicit
-   * Save button and "Develop fully" (which must save first so Deep Spark has
-   * a seedPageId to upgrade in place). */
+   * Save button and "Develop fully" (which saves only after the user confirms
+   * the Deep Spark cost estimate). */
   async function persistSeed(seed: Seed, index: number): Promise<string> {
     const existing = seedUi[index]
     if (existing?.status === "saved") return existing.pageId
     setSeedUi((prev) => ({ ...prev, [index]: { status: "saving" } }))
-    const result = await saveSeedRemote(seed)
-    const pageId = result.path.replace(/\.md$/, "")
-    setSeedUi((prev) => ({ ...prev, [index]: { status: "saved", pageId } }))
-    onIdeaSaved?.()
-    return pageId
+    try {
+      const result = await saveSeedRemote(seed)
+      const pageId = result.path.replace(/\.md$/, "")
+      setSeedUi((prev) => ({ ...prev, [index]: { status: "saved", pageId } }))
+      onIdeaSaved?.()
+      return pageId
+    } catch (err) {
+      setSeedUi((prev) => ({
+        ...prev,
+        [index]: { status: "error", message: err instanceof Error ? err.message : String(err) },
+      }))
+      throw err
+    }
   }
 
   async function handleQuickSpark() {
     startedHere.current = true
     setQuickState({ status: "loading" })
     setSeedUi({})
+    deepLockRef.current = false
+    confirmRunningRef.current = false
     setDeepState({ status: "idle" })
     try {
       const result = await quickSparkRemote({ direction, clusterPageIds })
@@ -113,62 +154,74 @@ export function SparkPanel({ clusterPageIds, onIdeaSaved }: SparkPanelProps) {
   async function handleSaveSeed(seed: Seed, index: number) {
     try {
       await persistSeed(seed, index)
-    } catch (err) {
-      setSeedUi((prev) => ({
-        ...prev,
-        [index]: { status: "error", message: err instanceof Error ? err.message : String(err) },
-      }))
+    } catch {
+      // persistSeed already records the error state on seedUi[index]
     }
   }
 
-  async function runDeep(opts: {
-    direction: string
-    clusterPageIds?: string[]
-    seedPageId?: string
-    seedIndex?: number
-  }) {
-    const costUsd = await estimateRemote()
-    if (!window.confirm(formatDeepSparkConfirm(costUsd))) return
-    startedHere.current = true
-
-    setDeepState({ status: "running", phase: null, seedIndex: opts.seedIndex })
+  async function beginDeep(request: PendingDeepRun) {
+    if (deepLockRef.current) return
+    deepLockRef.current = true
+    setDeepState({ status: "estimating", seedIndex: request.seedIndex })
     try {
+      const costUsd = await estimateRemote()
+      setDeepState({ status: "confirming", costUsd, request, seedIndex: request.seedIndex })
+    } catch (err) {
+      deepLockRef.current = false
+      setDeepState({
+        status: "error",
+        message: err instanceof Error ? err.message : String(err),
+        seedIndex: request.seedIndex,
+      })
+    }
+  }
+
+  async function confirmDeep(request: PendingDeepRun) {
+    if (confirmRunningRef.current) return
+    confirmRunningRef.current = true
+    startedHere.current = true
+    setDeepState({ status: "running", phase: null, seedIndex: request.seedIndex })
+    try {
+      const seedPageId =
+        request.seed !== undefined && request.seedIndex !== undefined
+          ? await persistSeed(request.seed, request.seedIndex)
+          : undefined
       const result = await deepSparkRemote(
         {
-          direction: opts.direction,
-          clusterPageIds: opts.clusterPageIds,
-          seedPageId: opts.seedPageId,
+          direction: request.direction,
+          clusterPageIds: request.clusterPageIds,
+          seedPageId,
         },
         (phase) => setDeepState((prev) => (prev.status === "running" ? { ...prev, phase } : prev)),
       )
-      setDeepState({ status: "done", outcome: result.outcome, costUsd: result.costUsd, seedIndex: opts.seedIndex })
+      setDeepState({ status: "done", outcome: result.outcome, costUsd: result.costUsd, seedIndex: request.seedIndex })
       if (result.outcome.kind === "idea") onIdeaSaved?.()
     } catch (err) {
       setDeepState({
         status: "error",
         message: err instanceof Error ? err.message : String(err),
-        seedIndex: opts.seedIndex,
+        seedIndex: request.seedIndex,
       })
+    } finally {
+      confirmRunningRef.current = false
+      deepLockRef.current = false
     }
   }
 
   async function handleDeepSpark() {
-    await runDeep({ direction, clusterPageIds })
+    await beginDeep({ direction, clusterPageIds })
   }
 
   async function handleDevelopSeed(seed: Seed, index: number) {
-    try {
-      const seedPageId = await persistSeed(seed, index)
-      await runDeep({
-        direction: `${seed.title}: ${seed.hook}`,
-        clusterPageIds: seed.groundingPageIds,
-        seedPageId,
-        seedIndex: index,
-      })
-    } catch (err) {
-      setDeepState({ status: "error", message: err instanceof Error ? err.message : String(err), seedIndex: index })
-    }
+    await beginDeep({
+      direction: `${seed.title}: ${seed.hook}`,
+      clusterPageIds: seed.groundingPageIds,
+      seed,
+      seedIndex: index,
+    })
   }
+
+  const deepRunStatusForSeeds = deepBusy ? "running" : deepState.status
 
   return (
     <div>
@@ -183,7 +236,7 @@ export function SparkPanel({ clusterPageIds, onIdeaSaved }: SparkPanelProps) {
       <div className="mt-2 flex flex-wrap items-center gap-2">
         <button
           type="button"
-          onClick={handleQuickSpark}
+          onClick={() => void handleQuickSpark()}
           disabled={!canRun}
           className="text-[13px] text-on-accent bg-orange hover:bg-orange/90 rounded-pill px-4 py-1.5 font-medium disabled:opacity-50"
         >
@@ -191,11 +244,11 @@ export function SparkPanel({ clusterPageIds, onIdeaSaved }: SparkPanelProps) {
         </button>
         <button
           type="button"
-          onClick={handleDeepSpark}
+          onClick={() => void handleDeepSpark()}
           disabled={!canRun}
           className="text-[13px] text-espresso rounded-pill border border-border-warm px-4 py-1.5 disabled:opacity-50"
         >
-          Deep Spark
+          {deepState.status === "estimating" && deepState.seedIndex === undefined ? "Estimating…" : "Deep Spark"}
         </button>
         {clusterPageIds && clusterPageIds.length > 0 && (
           <span className="text-[12px] text-muted-text tracking-body">
@@ -216,12 +269,44 @@ export function SparkPanel({ clusterPageIds, onIdeaSaved }: SparkPanelProps) {
               key={i}
               seed={seed}
               saveState={seedUi[i] ?? { status: "idle" }}
-              onSave={() => handleSaveSeed(seed, i)}
-              onDevelop={() => handleDevelopSeed(seed, i)}
+              onSave={() => void handleSaveSeed(seed, i)}
+              onDevelop={() => void handleDevelopSeed(seed, i)}
               developBusy={deepState.status === "running" && deepState.seedIndex === i}
-              developDisabled={isDevelopButtonDisabled(deepState.status, seedUi[i]?.status ?? "idle")}
+              developDisabled={isDevelopButtonDisabled(deepRunStatusForSeeds, seedUi[i]?.status ?? "idle")}
             />
           ))}
+        </div>
+      )}
+
+      {deepState.status === "estimating" && deepState.seedIndex !== undefined && (
+        <div className="mt-4 border border-border-warm rounded-card px-4 py-3 bg-light-surface text-[13px] text-muted-text">
+          Estimating Deep Spark cost…
+        </div>
+      )}
+
+      {deepState.status === "confirming" && (
+        <div
+          role="dialog"
+          aria-label="Confirm Deep Spark"
+          className="mt-4 border border-border-warm rounded-card px-4 py-3 bg-light-surface"
+        >
+          <p className="text-[13px] text-espresso">{formatDeepSparkConfirm(deepState.costUsd)}</p>
+          <div className="mt-3 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void confirmDeep(deepState.request)}
+              className="text-[13px] text-on-accent bg-orange hover:bg-orange/90 rounded-pill px-4 py-1.5 font-medium transition-colors"
+            >
+              Proceed
+            </button>
+            <button
+              type="button"
+              onClick={cancelDeep}
+              className="text-[13px] text-muted-text hover:text-espresso rounded-pill border border-border-warm px-3 py-1.5 transition-colors"
+            >
+              Cancel
+            </button>
+          </div>
         </div>
       )}
 

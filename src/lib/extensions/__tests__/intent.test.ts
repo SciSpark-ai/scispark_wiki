@@ -55,6 +55,13 @@ it("runs one semantic match, clarifies uncertainty, and offers Tools when nothin
   expect(await resolveToolIntent(ctx, { ...input, operationId: randomUUID() })).toMatchObject({ kind: "add-tool" })
   expect(await resolveToolIntent(ctx, { ...input, operationId: randomUUID(), question: "What does a p value mean?" })).toEqual({ kind: "chat" })
 })
+it("uses the ongoing discussion and paper context when matching an implicit follow-up", async () => {
+  const { ctx, input, classify, tools } = await fixture()
+  classify.mockResolvedValueOnce({ kind: "tools", toolIds: [1] })
+  const threaded = { ...input, question: "Find newer work like that", conversation: "user: Explain the attention-decoding method\nassistant: It uses EEG to track a listener.", paperContext: "State-guided auditory attention decoding" }
+  expect(await resolveToolIntent(ctx, threaded)).toMatchObject({ kind: "run", tool: tools[1].ref })
+  expect(classify).toHaveBeenCalledWith(ctx, expect.objectContaining({ conversation: threaded.conversation, paperContext: threaded.paperContext }), expect.any(Array))
+})
 it("consumes a choice once across racing selections and replays the winning selection", async () => {
   const { ctx, input, tools, starts } = await fixture()
   const result = await resolveToolIntent(ctx, input); if (result.kind !== "choose") throw Error("Expected choice")

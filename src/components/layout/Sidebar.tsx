@@ -112,53 +112,90 @@ export function Sidebar({ collapsed = false, onNavigate }: SidebarProps) {
   const [loggingOut, setLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const isMenuOpen = menuOpen && !collapsed && !disabled;
 
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!isMenuOpen) return;
     function onDown(e: MouseEvent) {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) setMenuOpen(false);
     }
-    document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
-  }, [menuOpen]);
-
-  // Review-inbox count for the Wiki nav badge. Reloaded whenever pathname
-  // changes so acting on the inbox (e.g. dismissing/undoing) refreshes the
-  // count on return. Failures resolve to 0 silently — the nav must never
-  // break on a vault hiccup.
-  const [inboxCount, setInboxCount] = useState(0);
-
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const vault = await getOpenVault();
-        const count = await reviewCount(vault);
-        if (!cancelled) setInboxCount(count);
-      } catch {
-        if (!cancelled) setInboxCount(0);
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setMenuOpen(false);
+        menuTriggerRef.current?.focus();
       }
-    })();
+    }
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKeyDown, true);
     return () => {
-      cancelled = true;
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [pathname]);
+  }, [isMenuOpen]);
 
-  // Recent chat sessions for the quiet nav-aid list under History. Reloaded on
-  // pathname change so starting/continuing a conversation is reflected on
-  // return, same rationale as the inbox count above. Failures resolve to an
-  // empty list silently — the nav must never break on a vault hiccup.
-  const [recentSessions, setRecentSessions] = useState<ChatSession[]>([]);
+  // Review-inbox count and recent chat sessions loaded in a single lightweight
+  // request per pathname change so navigation never triggers an N+1 vault
+  // waterfall or transfers full chat transcripts. Falls back to the vault
+  // helpers if `/api/sidebar/summary` is unavailable (e.g. unit-test mocks).
+  const [inboxCount, setInboxCount] = useState(0);
+  const [recentSessions, setRecentSessions] = useState<
+    Array<{ id: string; title: string; createdAt?: string; preview?: string }>
+  >([]);
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const vault = await getOpenVault();
-        const sessions = await listSessions(vault);
-        if (!cancelled) setRecentSessions(sessions.slice(0, RECENT_CHATS_LIMIT));
+        const res = await fetch("/api/sidebar/summary", { cache: "no-store" });
+        if (res.ok) {
+          const data = (await res.json()) as {
+            inboxCount?: unknown;
+            recentSessions?: unknown;
+          };
+          if (!cancelled) {
+            setInboxCount(typeof data.inboxCount === "number" ? data.inboxCount : 0);
+            setRecentSessions(
+              Array.isArray(data.recentSessions)
+                ? (data.recentSessions as Array<{
+                    id: string;
+                    title: string;
+                    createdAt?: string;
+                    preview?: string;
+                  }>).slice(0, RECENT_CHATS_LIMIT)
+                : [],
+            );
+          }
+          return;
+        }
       } catch {
-        if (!cancelled) setRecentSessions([]);
+        // Fall through to direct vault helpers (used by isolated component tests).
+      }
+
+      try {
+        const vault = await getOpenVault();
+        const [count, sessions] = await Promise.all([
+          reviewCount(vault).catch(() => 0),
+          listSessions(vault).catch(() => [] as ChatSession[]),
+        ]);
+        if (!cancelled) {
+          setInboxCount(count);
+          setRecentSessions(
+            sessions.slice(0, RECENT_CHATS_LIMIT).map((session) => ({
+              id: session.id,
+              title: session.title,
+              createdAt: session.createdAt,
+              preview: session.messages?.find((message) => message.role === "user")?.content,
+            })),
+          );
+        }
+      } catch {
+        if (!cancelled) {
+          setInboxCount(0);
+          setRecentSessions([]);
+        }
       }
     })();
     return () => {
@@ -185,6 +222,7 @@ export function Sidebar({ collapsed = false, onNavigate }: SidebarProps) {
         key={item.key}
         href={item.href}
         onClick={onNavigate}
+        title={collapsed ? item.label : undefined}
         className={`flex items-center gap-3 px-3 py-2.5 rounded-[10px] text-[15px] tracking-body transition-colors ${
           isActive
             ? "bg-card-surface text-espresso font-medium"
@@ -207,19 +245,20 @@ export function Sidebar({ collapsed = false, onNavigate }: SidebarProps) {
       {/* Toggle + logo — toggle at x=24 in both states, label fades */}
       <div className="mb-3 flex items-center gap-3 flex-shrink-0">
         {!onNavigate && <button
-          onClick={toggleDesktopSidebar}
+          onClick={() => { setMenuOpen(false); toggleDesktopSidebar(); }}
           className="px-3 py-2.5 text-muted-text hover:text-espresso transition-colors rounded-[10px] hover:bg-card-surface/50 flex items-center flex-shrink-0"
           aria-label={collapsed ? "Open sidebar" : "Close sidebar"}
+          title={collapsed ? "Open sidebar" : "Close sidebar"}
         >
           <PanelLeftClose size={18} strokeWidth={1.8} />
         </button>}
         <BrandLogo className={fadeLabel} />
         {onNavigate ? <button type="button" onClick={onNavigate} aria-label="Close menu" className="ml-auto flex h-11 w-11 items-center justify-center rounded-btn text-muted-text hover:bg-card-surface hover:text-espresso"><X size={20} /></button>
-          : <ThemeToggle className={collapsed ? "invisible" : "ml-auto"} />}
+          : <ThemeToggle inert={collapsed} className={collapsed ? "invisible" : "ml-auto"} />}
       </div>
 
       {/* Grouped nav — icons always at same position */}
-      <nav className={`flex-1 min-h-0 overflow-y-auto ${disabled ? "opacity-40 pointer-events-none" : ""}`}>
+      <nav inert={disabled} className={`flex-1 min-h-0 overflow-y-auto ${disabled ? "opacity-40 pointer-events-none" : ""}`}>
         {NAV_GROUPS.map((group) => (
           <div key={group.heading}>
             <div
@@ -241,7 +280,7 @@ export function Sidebar({ collapsed = false, onNavigate }: SidebarProps) {
                 <Link
                   href={`/chat/${session.id}`}
                   onClick={onNavigate}
-                  title={session.messages?.find((message) => message.role === "user")?.content ?? session.title}
+                  title={session.preview ?? session.title}
                   className="block rounded-[10px] py-1.5 pl-[42px] pr-3 text-[13px] text-muted-text tracking-body transition-colors hover:bg-card-surface/50 hover:text-espresso"
                 >
                   <span className="block truncate">{session.title}</span>
@@ -254,10 +293,10 @@ export function Sidebar({ collapsed = false, onNavigate }: SidebarProps) {
       </nav>
 
       {/* Account menu — hidden when collapsed */}
-      <div className={`${fadeBlock} ${disabled ? "opacity-40 pointer-events-none" : ""}`}>
+      <div inert={collapsed || disabled} className={`${fadeBlock} ${disabled ? "opacity-40 pointer-events-none" : ""}`}>
         <hr className="border-border-warm mx-[10px] my-[14px]" />
         <div ref={menuRef} className="relative">
-          {menuOpen && (
+          {isMenuOpen && (
             <div className="absolute bottom-full left-0 mb-2 w-48 overflow-hidden rounded-card border border-border-warm bg-light-surface py-1 shadow-lg">
               <Link
                 href="/profile"
@@ -296,10 +335,11 @@ export function Sidebar({ collapsed = false, onNavigate }: SidebarProps) {
             </div>
           )}
           <button
+            ref={menuTriggerRef}
             type="button"
-            onClick={() => setMenuOpen(true)}
+            onClick={() => setMenuOpen((open) => !open)}
             aria-label="Profile menu"
-            aria-expanded={menuOpen}
+            aria-expanded={isMenuOpen}
             className="flex items-center gap-3 px-3 py-2.5 rounded-[10px] transition-colors hover:bg-card-surface/50 w-full text-left"
           >
             <UserAvatar />

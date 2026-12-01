@@ -170,6 +170,32 @@ describe("mergeRecords", () => {
     expect(mergeRecords(a, b).source).toBe("arxiv")
     expect(mergeRecords(b, a).source).toBe("openalex")
   })
+
+  it("never lets explicit undefined or blank id fields overwrite defined ids from b", () => {
+    const a = makeRecord({ ids: { doi: undefined, arxiv: "  ", openalex: "W123", pmid: undefined, s2: undefined } })
+    const b = makeRecord({ ids: { doi: "10.1000/abc", arxiv: "2406.01234", pmid: "999888", s2: "s2-id" } })
+    expect(mergeRecords(a, b).ids).toEqual({
+      doi: "10.1000/abc",
+      arxiv: "2406.01234",
+      openalex: "W123",
+      pmid: "999888",
+      s2: "s2-id",
+    })
+  })
+
+  it("merges sourceQuality metadata while omitting it when absent on both sides", () => {
+    const plain = mergeRecords(makeRecord(), makeRecord())
+    expect(plain.sourceQuality).toBeUndefined()
+    const a = makeRecord({ sourceQuality: { isCore: true, twoYrMeanCitedness: 3.5, sourceType: "journal" } })
+    const b = makeRecord({ sourceQuality: { isCore: false, twoYrMeanCitedness: 5.2, hIndex: 120, isInDoaj: true } })
+    expect(mergeRecords(a, b).sourceQuality).toEqual({
+      isCore: true,
+      twoYrMeanCitedness: 5.2,
+      hIndex: 120,
+      isInDoaj: true,
+      sourceType: "journal",
+    })
+  })
 })
 
 describe("PaperSourceError", () => {

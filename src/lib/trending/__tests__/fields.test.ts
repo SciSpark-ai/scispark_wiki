@@ -112,6 +112,25 @@ describe("slugify", () => {
     expect(slugify("Natural Language Processing")).toBe("natural-language-processing")
     expect(slugify("  C++ & Rust!  ")).toBe("c-rust")
   })
+
+  it("preserves CJK and non-ASCII Unicode letters instead of erasing them", () => {
+    expect(slugify("神经科学")).toBe("神经科学")
+    expect(slugify("认知神经科学 / 脑机接口")).toBe("认知神经科学-脑机接口")
+    expect(slugify("生物学 & AI")).toBe("生物学-ai")
+    expect(slugify("Künstliche Intelligenz")).toBe("künstliche-intelligenz")
+    expect(slugify("   ---!!!   ")).toBe("")
+  })
+})
+
+describe("Unicode / CJK topic derivation", () => {
+  it("preserves and splits Chinese topics written with CJK punctuation", () => {
+    const md = "## Active topics\n\n- 神经科学、认知心理学，临床医学\n"
+    expect(deriveTrackedFields(md)).toEqual([
+      { slug: "神经科学", label: "神经科学" },
+      { slug: "认知心理学", label: "认知心理学" },
+      { slug: "临床医学", label: "临床医学" },
+    ])
+  })
 })
 
 describe("effectiveTrackedFields", () => {

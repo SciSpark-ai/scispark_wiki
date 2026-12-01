@@ -1,3 +1,5 @@
+import { realpath } from "node:fs/promises"
+import { basename, dirname, join, resolve } from "node:path"
 import type { VaultStorage } from "../vault/storage"
 import { NodeFsVaultStorage } from "../vault/node-fs-storage"
 import { resolveVaultRoot } from "../vault/vault-path"
@@ -9,26 +11,42 @@ import { PROFILE_COOKIE, PROFILE_HEADER } from "../local-profile-contract"
 const vaults = new Map<string, Promise<VaultStorage>>()
 let testOverride: VaultStorage | null = null
 
+/** Resolve symlink aliases (e.g. /var -> /private/var on macOS) so cached vault
+ * roots and coordinationKeys match local-profiles' canonical profile.vaultPath. */
+async function canonicalVaultRoot(root: string): Promise<string> {
+  const resolved = resolve(/* turbopackIgnore: true */ root)
+  try {
+    return await realpath(/* turbopackIgnore: true */ resolved)
+  } catch {
+    try {
+      return join(await realpath(/* turbopackIgnore: true */ dirname(resolved)), basename(resolved))
+    } catch {
+      return resolved
+    }
+  }
+}
+
 /** Test hook: force the server vault (pass null to clear). */
 export function setServerVaultForTests(storage: VaultStorage | null): void {
   testOverride = storage
   vaults.clear()
 }
 
-/** Cache storage by root, never by a mutable global active profile. */
-export function openServerVault(root: string): Promise<VaultStorage> {
-  if (!vaults.has(root)) {
+/** Cache storage by canonical root, never by a mutable global active profile. */
+export async function openServerVault(root: string): Promise<VaultStorage> {
+  const canonical = await canonicalVaultRoot(root)
+  if (!vaults.has(canonical)) {
     const pending = (async () => {
-      const storage = new NodeFsVaultStorage(root)
+      const storage = new NodeFsVaultStorage(canonical)
       await openVault(storage)
       return storage
     })().catch((err) => {
-      vaults.delete(root)
+      vaults.delete(canonical)
       throw err
     })
-    vaults.set(root, pending)
+    vaults.set(canonical, pending)
   }
-  return vaults.get(root)!
+  return vaults.get(canonical)!
 }
 
 /** Startup recovery and the opt-in scheduler retain their explicit configured vault. */
@@ -37,7 +55,7 @@ export async function getDefaultServerVault(): Promise<VaultStorage> {
   // Startup recovery opens/scaffolds this vault before the profile UI. Capture
   // new versus legacy origin first, so a fresh launch never inherits tools.
   await initializeLocalProfiles()
-  return openServerVault(resolveVaultRoot())
+  return openServerVault(await canonicalVaultRoot(resolveVaultRoot()))
 }
 
 /** Resolve the request's session once before handing storage to background work. */

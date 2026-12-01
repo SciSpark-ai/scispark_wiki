@@ -4,6 +4,8 @@ import type { LLMProvider, Tier } from "../llm/types"
 import type { LLMSettings } from "../llm/settings"
 import type { PaperRecord } from "../papers/types"
 import { paperKey } from "../papers/types"
+import { feedExclusionReason } from "../papers/eligibility"
+import { isNonResearchBreakoutType } from "../papers/openalex"
 import type { TopicGroupFn, TopWorksFn } from "../papers/node-search"
 import { findPaperPage } from "../papers/page-state"
 import { paperSlug } from "../wiki/authoring"
@@ -13,7 +15,13 @@ import { logEvent } from "../events/log"
 import type { TrackedField } from "./fields"
 import { loadTrendingSettings, saveDerivedAnchors } from "./settings"
 import type { AnchorDiscipline } from "./anchors"
-import { deriveAnchorDisciplines, openAlexFieldId, manualAnchorError } from "./anchors"
+import {
+  deriveAnchorDisciplines,
+  openAlexFieldId,
+  manualAnchorError,
+  interestsFingerprint,
+  shouldRederiveAnchors,
+} from "./anchors"
 import {
   completeWindows,
   rankHeatingTopics,
@@ -26,7 +34,7 @@ import {
 import { topicLens } from "./lens"
 import type { CountFn } from "./counts"
 import { trendingSkill } from "../skills/trending"
-import { DASHBOARD_CACHE_PATH, TRENDING_BOARD_VERSION } from "./cache"
+import { DASHBOARD_CACHE_PATH, TRENDING_BOARD_VERSION, loadBoard } from "./cache"
 import type { BoardTopic, TrendingBoard } from "./types"
 
 // Server orchestration. Browser consumers must use ./cache and ./types.
@@ -39,6 +47,11 @@ const DAY_MS = 24 * 60 * 60 * 1000
 const MAX_TOPIC_PAPERS = 3
 /** Breakout papers kept for the secondary strip. */
 const MAX_BREAKOUTS = 5
+/**
+ * Over-fetch per anchor before anomaly filtering so excluding misdated classics,
+ * books, datasets, or errata still leaves up to MAX_BREAKOUTS clean papers.
+ */
+const BREAKOUT_FETCH_LIMIT = 25
 /**
  * How far back the breakout strip looks, ending where the leaderboard's recent
  * window ends. Deliberately MUCH wider than that two-week window: citations
@@ -306,18 +319,28 @@ async function runTrendingBoardUncached(storage: VaultStorage, opts: RunTrending
     generatedAt,
   }
 
-  await storage.write(DASHBOARD_CACHE_PATH, JSON.stringify(board, null, 2))
+  // Never overwrite an existing healthy cached board with an empty outage result
+  // when every OpenAlex lookup fails.
+  const totalOutage = ranked.length === 0 && breakoutRecords.length === 0 && dataErrors.length > 0
+  const existingBoard = totalOutage ? await loadBoard(storage).catch(() => null) : null
+  const preserveHealthyCache =
+    existingBoard !== null && (existingBoard.topics.length > 0 || existingBoard.breakouts.length > 0)
+  if (!preserveHealthyCache) {
+    await storage.write(DASHBOARD_CACHE_PATH, JSON.stringify(board, null, 2))
+  }
   await logEvent(storage, { type: "trending_refresh", fieldCount: opts.fields.length, costUsd }, now)
   return board
 }
 
 /**
- * A NON-EMPTY stored list is authoritative — hand-set or already-derived, it is
- * never silently recomputed. An empty automatic list means derive. An empty
- * manual list is invalid and requires an explicit edit/reset in Settings.
+ * Manual (`anchorsOverridden: true`) anchors are always authoritative. Auto-derived
+ * anchors stay cached while the user's interest fingerprint matches, and
+ * automatically re-derive when the user's Profile interests change (so Trending
+ * never stays permanently locked onto an outdated initial inference).
  *
- * If derivation yields no recognized fields, ask the user to choose fields.
- * Never substitute arbitrary text queries for a canonical taxonomy scope.
+ * If derivation yields no recognized fields and no prior anchors exist, ask the
+ * user to choose fields. Never substitute arbitrary text queries for a canonical
+ * taxonomy scope.
  */
 async function resolveAnchors(
   storage: VaultStorage,
@@ -327,22 +350,32 @@ async function resolveAnchors(
   const settings = await loadTrendingSettings(storage).catch(() => null)
   const scopeError = manualAnchorError(settings)
   if (scopeError) throw new Error(scopeError)
-  if (settings && settings.anchors.length > 0) return settings.anchors
+
+  const interestLabels = opts.fields.map((f) => f.label)
+  const currentFingerprint = interestsFingerprint(interestLabels)
+  const needsRederive = shouldRederiveAnchors(settings, interestLabels)
+
+  if (settings && settings.anchors.length > 0 && !needsRederive) {
+    return settings.anchors
+  }
 
   const derived = await deriveAnchorDisciplines(
-    opts.fields.map((f) => f.label),
+    interestLabels,
     opts.fieldGroupFn,
     recentWindow,
   ).catch(() => [] as AnchorDiscipline[])
   if (derived.length > 0) {
     // Patched inside the settings write-lock (never a snapshot-then-overwrite):
     // a cadence/fields edit made while derivation was in flight must survive.
-    try { return await saveDerivedAnchors(storage, derived) } catch (err) {
+    try {
+      return await saveDerivedAnchors(storage, derived, currentFingerprint || undefined)
+    } catch (err) {
       console.warn("[trending] persisting derived anchors failed:", err)
     }
   }
 
-  // A user can choose topics while the network derivation is in flight.
+  // A user can choose topics while the network derivation is in flight, or a
+  // re-derivation can transiently fail while prior anchors already exist.
   const latest = await loadTrendingSettings(storage)
   const latestError = manualAnchorError(latest)
   if (latestError) throw new Error(latestError)
@@ -519,6 +552,7 @@ async function retrieveBreakouts(
   recentWindow: DateWindow,
 ): Promise<PaperRecord[]> {
   const fromDate = shiftIsoDate(recentWindow.toDate, -BREAKOUT_WINDOW_DAYS)
+  const fromYear = Number(fromDate.slice(0, 4))
   const merged = new Map<string, PaperRecord>()
 
   for (const anchor of anchors) {
@@ -529,10 +563,14 @@ async function retrieveBreakouts(
         ...(anchor.subfieldIds?.length ? { subfieldIds: anchor.subfieldIds } : {}),
         fromDate,
         toDate: recentWindow.toDate,
-        limit: MAX_BREAKOUTS,
+        limit: BREAKOUT_FETCH_LIMIT,
+        excludeAnomalousCitations: true,
       })
       for (const record of records) {
         if (typeof record.citationCount !== "number" || record.citationCount <= 0) continue
+        if (feedExclusionReason(record) !== null) continue
+        if (isNonResearchBreakoutType(record.publicationTypes)) continue
+        if (typeof record.year === "number" && Number.isFinite(fromYear) && record.year < fromYear) continue
         const key = paperKey(record)
         const existing = merged.get(key)
         if (!existing || (existing.citationCount ?? 0) < record.citationCount) merged.set(key, record)

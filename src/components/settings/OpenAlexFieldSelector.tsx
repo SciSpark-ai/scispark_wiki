@@ -97,7 +97,7 @@ function SubfieldSelection({ anchor, onChange }: {
             <span className="min-w-0 text-pretty">{subfield.label}</span>
           </label>)}
         </div>
-        {anchor.subfieldIds !== undefined && <Button type="button" size="sm" variant="quiet"
+        {(anchor.subfieldIds?.length ?? 0) > 0 && <Button type="button" size="sm" variant="quiet"
           onClick={() => onChange({ ...anchor, subfieldIds: [] })}>Include entire field</Button>}
       </div>}
     </details>

@@ -2,9 +2,11 @@
 
 import dynamic from "next/dynamic"
 import Link from "next/link"
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { BackLink } from "@/components/ui/BackLink"
+import { COMPANION_CLEARANCE } from "@/components/layout/companion-clearance"
 import type { SurfaceSelection } from "./HtmlSurface"
-import HighlightLayer from "./HighlightLayer"
+import HighlightLayer, { type HighlightAnchorRect } from "./HighlightLayer"
 import AskableSurface from "./AskableSurface"
 import type { ReaderContent } from "@/lib/reader/load"
 import { paperKey, type PaperRecord } from "@/lib/papers/types"
@@ -94,7 +96,17 @@ export default function ReaderView({ paper, content, storage }: ReaderViewProps)
   const [surfaceRoot, setSurfaceRoot] = useState<HTMLElement | null>(null)
   const [highlights, setHighlights] = useState<Highlight[]>([])
   const [sourcePageId, setSourcePageId] = useState<string | undefined>(undefined)
+  const [pendingRemoval, setPendingRemoval] = useState<{
+    id: string
+    left: number
+    top: number
+    bottom: number
+  } | null>(null)
+  const [removingHighlightId, setRemovingHighlightId] = useState<string | null>(null)
+  const [removalError, setRemovalError] = useState<string | null>(null)
   const addingHighlightRef = useRef(false)
+  const removePopoverRef = useRef<HTMLDivElement | null>(null)
+  const cancelRemoveButtonRef = useRef<HTMLButtonElement | null>(null)
 
   // Read from a ref inside async handlers so a stale closure over an earlier
   // render's `surfaceText` can never anchor against outdated text.
@@ -159,15 +171,93 @@ export default function ReaderView({ paper, content, storage }: ReaderViewProps)
     }
   }
 
-  async function handleRemoveHighlight(id: string) {
-    await removeHighlight(storage, key, id)
-    setHighlights(await listHighlights(storage, key))
+  function handleClickHighlight(id: string, anchor?: HighlightAnchorRect) {
+    setRemovalError(null)
+    setPendingRemoval({
+      id,
+      left: anchor?.left ?? 24,
+      top: anchor?.top ?? 80,
+      bottom: anchor?.bottom ?? 100,
+    })
   }
+
+  async function confirmRemoveHighlight() {
+    if (!pendingRemoval || removingHighlightId) return
+    const targetId = pendingRemoval.id
+    setRemovingHighlightId(targetId)
+    setRemovalError(null)
+    try {
+      await removeHighlight(storage, key, targetId)
+      setHighlights(await listHighlights(storage, key))
+      setPendingRemoval(null)
+    } catch (err) {
+      setRemovalError(err instanceof Error ? err.message : "Could not remove highlight.")
+    } finally {
+      setRemovingHighlightId(null)
+    }
+  }
+
+  // Clamp/flip the highlight removal confirmation popover inside the viewport.
+  useLayoutEffect(() => {
+    const popover = removePopoverRef.current
+    if (!pendingRemoval || !popover) return
+    const rect = popover.getBoundingClientRect()
+    const edgeMargin = 8
+    const gap = 8
+    const maxLeft = Math.max(edgeMargin, window.innerWidth - rect.width - edgeMargin)
+    const left = Math.max(edgeMargin, Math.min(pendingRemoval.left, maxLeft))
+
+    const aboveTop = pendingRemoval.top - rect.height - gap
+    let top: number
+    if (aboveTop >= edgeMargin) {
+      top = aboveTop
+    } else {
+      const belowTop = pendingRemoval.bottom + gap
+      const maxTop = Math.max(edgeMargin, window.innerHeight - rect.height - edgeMargin)
+      top = Math.max(edgeMargin, Math.min(belowTop, maxTop))
+    }
+    popover.style.left = `${left}px`
+    popover.style.top = `${top}px`
+  }, [pendingRemoval, removalError])
+
+  // Dismiss the highlight removal confirmation popover on outside click, Escape,
+  // or scroll, and move initial keyboard focus to Cancel so accidental Enter
+  // doesn't immediately delete.
+  useEffect(() => {
+    if (!pendingRemoval) return
+    cancelRemoveButtonRef.current?.focus()
+
+    function dismiss() {
+      setPendingRemoval(null)
+      setRemovalError(null)
+    }
+
+    function handlePointerDown(event: MouseEvent) {
+      if (removePopoverRef.current && event.target instanceof Node && removePopoverRef.current.contains(event.target)) {
+        return
+      }
+      dismiss()
+    }
+
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        event.preventDefault()
+        dismiss()
+      }
+    }
+
+    document.addEventListener("mousedown", handlePointerDown)
+    document.addEventListener("keydown", handleKeyDown)
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown)
+      document.removeEventListener("keydown", handleKeyDown)
+    }
+  }, [pendingRemoval])
 
   if (content.kind === "none") {
     const sourceUrl = originalPaperUrl(paper)
     return (
-      <main className="flex min-h-[calc(100dvh-2rem)] items-center justify-center px-5 py-12 sm:px-8">
+      <div className={`flex min-h-[calc(100dvh-2rem)] items-center justify-center px-5 py-12 sm:px-8 ${COMPANION_CLEARANCE}`}>
         <section aria-labelledby="reader-unavailable-title" className="w-full max-w-[720px] text-center">
           <h1
             id="reader-unavailable-title"
@@ -214,7 +304,7 @@ export default function ReaderView({ paper, content, storage }: ReaderViewProps)
             </p>
           )}
         </section>
-      </main>
+      </div>
     )
   }
 
@@ -227,9 +317,10 @@ export default function ReaderView({ paper, content, storage }: ReaderViewProps)
       enableHighlight
       onHighlight={(sel) => void handleHighlight(sel)}
     >
-      {({ onHtmlSelectionChange, onPdfSelect }) => (
+      {({ onHtmlSelectionChange, onPdfSelectionChange }) => (
         <div className="flex h-full min-h-0">
-          <div className="flex-1 min-w-0 overflow-y-auto p-7">
+          <div className={`flex-1 min-w-0 overflow-y-auto p-7 ${COMPANION_CLEARANCE}`}>
+            <BackLink fallbackHref={`/paper/${paperSlug(paper)}`} className="mb-4" />
             <h1 className="font-heading text-[22px] text-espresso tracking-heading mb-4 max-w-[68ch]">{displayTitle(paper.title)}</h1>
 
             {content.kind === "html" && (
@@ -245,7 +336,7 @@ export default function ReaderView({ paper, content, storage }: ReaderViewProps)
                   surfaceRoot={surfaceRoot}
                   surfaceText={surfaceText}
                   highlights={highlights}
-                  onClickHighlight={(id) => void handleRemoveHighlight(id)}
+                  onClickHighlight={handleClickHighlight}
                 />
               </div>
             )}
@@ -260,7 +351,7 @@ export default function ReaderView({ paper, content, storage }: ReaderViewProps)
               <PdfSurface
                 bytes={content.bytes}
                 onPlainText={setSurfaceText}
-                onSelect={onPdfSelect}
+                onSelectionChange={onPdfSelectionChange}
                 renderHighlights={() =>
                   highlights.length > 0 ? (
                     <div className="absolute top-2 right-2 rounded-btn border border-border-warm bg-light-surface px-2.5 py-1 text-[11px] text-muted-text shadow-sm">
@@ -272,6 +363,48 @@ export default function ReaderView({ paper, content, storage }: ReaderViewProps)
             )}
           </div>
 
+          {pendingRemoval && (
+            <div
+              ref={removePopoverRef}
+              role="dialog"
+              aria-label="Remove highlight"
+              style={{
+                position: "fixed",
+                top: Math.max(8, pendingRemoval.top - 8),
+                left: Math.max(8, pendingRemoval.left),
+                zIndex: 50,
+              }}
+              className="flex max-w-[calc(100vw-16px)] flex-col gap-2 rounded-faq border border-border-warm bg-light-surface px-3 py-2.5 shadow-lg"
+            >
+              <div className="flex items-center gap-2">
+                <span className="text-[12px] font-medium text-espresso">Remove highlight?</span>
+                <button
+                  type="button"
+                  disabled={removingHighlightId === pendingRemoval.id}
+                  onClick={() => void confirmRemoveHighlight()}
+                  className="rounded-pill bg-orange px-3 py-1 text-[12px] font-medium text-on-accent transition-colors hover:bg-orange/90 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange focus-visible:ring-offset-1"
+                >
+                  {removingHighlightId === pendingRemoval.id ? "Removing…" : "Remove"}
+                </button>
+                <button
+                  ref={cancelRemoveButtonRef}
+                  type="button"
+                  onClick={() => {
+                    setPendingRemoval(null)
+                    setRemovalError(null)
+                  }}
+                  className="rounded-pill px-2.5 py-1 text-[12px] text-muted-text transition-colors hover:bg-card-surface hover:text-espresso focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange focus-visible:ring-offset-1"
+                >
+                  Cancel
+                </button>
+              </div>
+              {removalError && (
+                <div role="alert" className="text-[12px] text-accent-ink">
+                  {removalError}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
     </AskableSurface>

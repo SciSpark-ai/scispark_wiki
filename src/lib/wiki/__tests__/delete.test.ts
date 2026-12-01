@@ -43,6 +43,27 @@ describe("isDeletablePage", () => {
       isDeletablePage(page("wiki/concepts/tms", "wiki/concepts/tms.md", fm("concept", "TMS"))),
     ).toBe(true)
   })
+
+  it("is true for nested wiki pages sharing a reserved or user-model basename", () => {
+    expect(
+      isDeletablePage(page("wiki/concepts/feedback", "wiki/concepts/feedback.md", fm("concept", "Feedback"))),
+    ).toBe(true)
+    expect(
+      isDeletablePage(page("wiki/concepts/index", "wiki/concepts/index.md", fm("concept", "Index"))),
+    ).toBe(true)
+    expect(
+      isDeletablePage(page("wiki/methods/schema", "wiki/methods/schema.md", fm("method", "Schema"))),
+    ).toBe(true)
+    expect(
+      isDeletablePage(page("wiki/notes/log", "wiki/notes/log.md", fm("note", "Log"))),
+    ).toBe(true)
+    expect(
+      isDeletablePage(page("wiki/notes/profile", "wiki/notes/profile.md", fm("note", "Profile"))),
+    ).toBe(true)
+    expect(
+      isDeletablePage(page("wiki/topics/interests", "wiki/topics/interests.md", fm("topic", "Interests"))),
+    ).toBe(true)
+  })
 })
 
 describe("backlinkCount", () => {

@@ -13,20 +13,33 @@ import { appendLog, writeIndex } from "../vault/index-builder"
 export const PROTECTED_PAGE_IDS = ["profile", "interests", "feedback"] as const
 
 const RESERVED_BASENAMES = new Set<string>(RESERVED_FILES)
+const PROTECTED_BASENAMES = new Set<string>(PROTECTED_PAGE_IDS.map((id) => `${id}.md`))
+
+function stripLeadingSlashes(value: string): string {
+  return value.replace(/^\/+/, "")
+}
 
 /**
  * Whether a wiki page may be deleted via `deletePage`. False for the app-maintained
  * reserved root files (`index.md`/`log.md`/`purpose.md`/`schema.md`, deterministically
- * rebuilt/appended by the app — never hand-edited or deleted) and the user-model pages
- * (`profile`/`interests`/`feedback`). Matched by basename so both a bare id ("profile")
- * and a `wiki/`-prefixed id ("wiki/profile") are protected.
+ * rebuilt/appended by the app — never hand-edited or deleted) and the root user-model
+ * pages (`profile`/`interests`/`feedback`, bare or directly under `wiki/`). Nested
+ * pages in subdirectories (e.g. `wiki/concepts/feedback.md`, `wiki/concepts/index.md`)
+ * are ordinary user content and remain deletable.
  */
 export function isDeletablePage(page: WikiPage): boolean {
-  const pathBasename = page.path.split("/").pop() ?? page.path
-  if (RESERVED_BASENAMES.has(pathBasename)) return false
+  const barePath = stripLeadingSlashes(page.path).replace(/^wiki\//, "")
+  if (!barePath.includes("/") && (RESERVED_BASENAMES.has(barePath) || PROTECTED_BASENAMES.has(barePath))) {
+    return false
+  }
 
-  const idBasename = page.id.split("/").pop() ?? page.id
-  if ((PROTECTED_PAGE_IDS as readonly string[]).includes(idBasename)) return false
+  const bareId = stripLeadingSlashes(page.id).replace(/^wiki\//, "")
+  if (
+    !bareId.includes("/") &&
+    ((PROTECTED_PAGE_IDS as readonly string[]).includes(bareId) || RESERVED_BASENAMES.has(`${bareId}.md`))
+  ) {
+    return false
+  }
 
   return true
 }

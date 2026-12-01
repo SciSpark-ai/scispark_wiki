@@ -8,7 +8,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
-import { NAV_CURRENT_KEY, NAV_DEPTH_KEY } from "@/lib/ui/nav-history"
+import { NAV_CURRENT_KEY, NAV_DEPTH_KEY, recordNavigation } from "@/lib/ui/nav-history"
 
 ;(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -101,6 +101,44 @@ describe("BackLink", () => {
     expect(anchor.textContent).toContain("←")
     expect(anchor.textContent).toContain("Back to wiki")
     expect(anchor.getAttribute("href")).toBe("/wiki")
+
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it("never ejects out of SciSpark after stepping back to the landing page", () => {
+    recordNavigation("/paper/a")
+    recordNavigation("/paper/b")
+    const { anchor, root, host } = mount(<BackLink fallbackHref="/" />)
+
+    // First click returns from /paper/b -> /paper/a via router.back()
+    expect(click(anchor)).toBe(true)
+    expect(backMock).toHaveBeenCalledTimes(1)
+
+    // NavHistoryTracker syncs /paper/a; stack is now back at landing index 0
+    recordNavigation("/paper/a")
+
+    // Second click on landing page falls through to fallbackHref instead of router.back()
+    expect(click(anchor)).toBe(false)
+    expect(backMock).toHaveBeenCalledTimes(1)
+
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it("falls back safely after browser popstate returns to the landing page", () => {
+    window.history.replaceState(null, "", "/paper/a")
+    recordNavigation("/paper/a")
+    window.history.pushState(null, "", "/paper/b")
+    recordNavigation("/paper/b")
+
+    // Simulate browser Back button returning to /paper/a
+    window.history.replaceState(null, "", "/paper/a")
+    window.dispatchEvent(new PopStateEvent("popstate"))
+
+    const { anchor, root, host } = mount(<BackLink fallbackHref="/" />)
+    expect(click(anchor)).toBe(false)
+    expect(backMock).not.toHaveBeenCalled()
 
     act(() => root.unmount())
     host.remove()

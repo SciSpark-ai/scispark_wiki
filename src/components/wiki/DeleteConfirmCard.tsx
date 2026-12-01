@@ -1,6 +1,7 @@
 "use client"
 
 import { useEffect } from "react"
+import Link from "next/link"
 import { Card } from "@/components/ui/Card"
 
 export interface DeleteConfirmCardProps {
@@ -37,8 +38,12 @@ export default function DeleteConfirmCard({
   return (
     <Card role="dialog" aria-label="Delete page" className="mt-3 px-4 py-3">
       <p className="text-[13px] text-espresso">
-        Delete &ldquo;{title}&rdquo;? The removal is recorded in your vault&rsquo;s change history and
-        stays recoverable, but there is no one-click undo yet.
+        Delete &ldquo;{title}&rdquo;? The removal is recorded in your vault&rsquo;s change history and can
+        be restored with Undo in{" "}
+        <Link href="/history?tab=changes" className="text-accent-ink hover:underline">
+          History → Changes
+        </Link>
+        .
       </p>
       {backlinks > 0 && (
         <p className="mt-1 text-[12px] text-muted-text">
@@ -46,7 +51,7 @@ export default function DeleteConfirmCard({
         </p>
       )}
       {error && (
-        <p className="mt-2 text-[12px] text-red-600" role="alert">
+        <p className="mt-2 text-[12px] text-accent-ink" role="alert">
           {error}
         </p>
       )}
@@ -55,7 +60,7 @@ export default function DeleteConfirmCard({
           type="button"
           disabled={busy}
           onClick={onConfirm}
-          className="text-[13px] text-red-600 hover:text-red-700 rounded-pill border border-border-warm px-4 py-1.5 font-medium transition-colors disabled:opacity-50"
+          className="text-[13px] text-accent-ink hover:text-accent-ink-hover rounded-pill border border-border-warm px-4 py-1.5 font-medium transition-colors disabled:opacity-50"
         >
           {busy ? "Deleting…" : "Delete"}
         </button>

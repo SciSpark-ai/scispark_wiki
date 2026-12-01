@@ -116,28 +116,36 @@ export const OpenCiteResultSchema = z.object({
 }).strict()
 export type OpenCiteResult = z.infer<typeof OpenCiteResultSchema>
 
-/** Explicit selections only; no default home/config expansion. */
+const DiscoveryAgentSchema = z.enum(["codex", "claude", "custom"])
+const DiscoveryLayoutSchema = z.enum(["config", "skills", "plugin-cache", "package"])
+/** Canonical roots saved after a user grants temporary discovery access. */
 export const DiscoveryRootSchema = z.object({
-  agent: z.enum(["codex", "claude", "custom"]),
-  layout: z.enum(["config", "skills", "plugin-cache", "package"]),
+  agent: DiscoveryAgentSchema,
+  layout: z.union([DiscoveryLayoutSchema, z.literal("skill-collection"), z.literal("plugin-collection"), z.literal("permission")]),
   path: z.string().min(1).max(4000).refine(value => value.startsWith("/") && !/[\x00-\x1f]/.test(value), "Select an absolute folder"),
 }).strict()
 export type DiscoveryRoot = z.infer<typeof DiscoveryRootSchema>
+/** A named location is resolved only after the user grants access. */
+export const DiscoveryRootSelectionSchema = z.union([
+  z.object({ agent: DiscoveryAgentSchema, layout: DiscoveryLayoutSchema, path: DiscoveryRootSchema.shape.path }).strict(),
+  z.object({ agent: z.literal("codex"), preset: z.literal("installed-skills") }).strict(),
+])
+export type DiscoveryRootSelection = z.infer<typeof DiscoveryRootSelectionSchema>
 export const DiscoveryGrantSchema = z.object({
   id: UuidSchema, profileId: ProfileIdSchema, vaultId: DigestSchema,
-  roots: z.array(DiscoveryRootSchema).min(1).max(16),
+  roots: z.array(DiscoveryRootSchema).min(1).max(64),
   createdAt: z.number().int().nonnegative(), expiresAt: z.number().int().nonnegative(), revoked: z.boolean(),
 }).strict()
 export type DiscoveryGrant = z.infer<typeof DiscoveryGrantSchema>
 export const DiscoveredSkillSchema = z.object({
   id: UuidSchema, name: Text, description: z.string().max(16000), identity: DigestSchema,
-  researchScore: z.number().int().min(0).max(100),
-  origins: z.array(z.object({ rootIndex: z.number().int().nonnegative().max(15), agent: DiscoveryRootSchema.shape.agent, label: Text }).strict()).min(1).max(1000),
+  researchScore: z.number().int().min(0).max(100), installed: z.boolean().default(false),
+  origins: z.array(z.object({ rootIndex: z.number().int().nonnegative().max(63), agent: DiscoveryRootSchema.shape.agent, label: Text }).strict()).min(1).max(1000),
   compatibility: CompatibilitySchema,
 }).strict()
 export type DiscoveredSkill = z.infer<typeof DiscoveredSkillSchema>
 export const DiscoveryActionSchema = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("grant"), operationId: UuidSchema, roots: z.array(DiscoveryRootSchema).min(1).max(16) }).strict(),
+  z.object({ action: z.literal("grant"), operationId: UuidSchema, roots: z.array(DiscoveryRootSelectionSchema).min(1).max(16) }).strict(),
   z.object({ action: z.literal("discover"), operationId: UuidSchema, grantId: UuidSchema }).strict(),
   z.object({ action: z.literal("stage"), operationId: UuidSchema, grantId: UuidSchema, candidateId: UuidSchema }).strict(),
   z.object({ action: z.literal("revoke"), operationId: UuidSchema, grantId: UuidSchema }).strict(),

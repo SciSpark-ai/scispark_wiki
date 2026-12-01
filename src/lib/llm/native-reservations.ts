@@ -7,8 +7,12 @@ export const NativeReservationSchema = z.object({
   billingMode: z.enum(["api", "subscription"]).default("api"),
   reservedUsd: z.number().nonnegative().nullable(), costUsd: z.number().nonnegative().nullable(),
   state: z.enum(["reserved", "settled", "acknowledged", "released"]),
-}).strict().refine(row => row.billingMode === "subscription" ? row.reservedUsd === null && row.costUsd === null : row.reservedUsd !== null,
-  "Native financial dollars must match the billing mode")
+}).strict().refine(
+  row => row.billingMode === "subscription"
+    ? row.reservedUsd === null && row.costUsd === null
+    : row.reservedUsd !== null || row.costUsd === null,
+  "Native financial dollars must match the billing mode",
+)
 export async function readNativeReservations(storage: VaultStorage) {
   const raw = await storage.read(NATIVE_RESERVATIONS_PATH)
   return raw === null ? [] : z.array(NativeReservationSchema).parse(JSON.parse(raw))

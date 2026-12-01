@@ -72,7 +72,7 @@ function SparkPageContent() {
 
       <div className="mt-10">
         <h2 className="font-heading text-[20px] text-espresso tracking-heading-card mb-3">Idea gallery</h2>
-        {bundleError && <p className="mb-3 text-[13px] text-red-700">Error: {bundleError}</p>}
+        {bundleError && <p role="alert" className="mb-3 text-[13px] text-accent-ink">Error: {bundleError}</p>}
         {bundle ? (
           <IdeaGallery bundle={bundle} />
         ) : bundleError ? null : (

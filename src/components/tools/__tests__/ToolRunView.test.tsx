@@ -142,3 +142,27 @@ it("shows the retained human root name and explains subscription limits",async()
  expect(document.body.textContent).toContain("This engine does not report dollar cost. Call and time limits still apply.")
  expect(document.querySelector("details")?.textContent).toContain("SKILL.md")
 })
+
+it("offers Retry when initial load fails with a non-transport error", async () => {
+  mocks.get.mockRejectedValueOnce(new Error("Could not authorize run access."))
+  await render(<ToolRunView runId={snapshot.id} />)
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("Could not authorize run access.")
+  await fireEvent.click(screen.getByRole("button", { name: "Retry" }))
+  expect(mocks.get).toHaveBeenCalledTimes(2)
+  expect(document.querySelector('[role="alert"]')).toBeNull()
+  expect(screen.getByText("3 calls used")).toBeTruthy()
+})
+
+it("offers Reconnect when the run observer hits a non-transport error", async () => {
+  snapshot = { ...snapshot, status: "running" }
+  mocks.watch
+    .mockRejectedValueOnce(new Error("Workflow observation rejected (500)."))
+    .mockImplementationOnce(async (_id, event, signal) => { observers.push({ event, signal }); await new Promise(resolve => signal.addEventListener("abort", resolve)) })
+  await render(<ToolRunView runId={snapshot.id} />)
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("Workflow observation rejected (500).")
+  await fireEvent.click(screen.getByRole("button", { name: "Reconnect" }))
+  await waitFor(() => expect(observers).toHaveLength(1))
+  expect(document.querySelector('[role="alert"]')).toBeNull()
+  await act(async () => { await observers[0].event({ runId: snapshot.id, seq: 1, type: "text", text: "Reconnected output" }) })
+  expect(screen.getByText("Reconnected output")).toBeTruthy()
+})

@@ -11,15 +11,20 @@
   flex-direction: column;
   align-items: center;
   gap: 16px;
-  padding: 16px 0;
+  padding: 16px 8px;
+  box-sizing: border-box;
+  width: 100%;
 }
 
 .page {
   position: relative;
+  max-width: 100%;
+  background: var(--surface-light);
 }
 
 .canvas {
   display: block;
+  max-width: 100%;
 }
 
 /* pdf.js's TextLayer class creates <span>/<br> children directly inside
@@ -41,6 +46,8 @@
   forced-color-adjust: none;
   transform-origin: 0 0;
   --total-scale-factor: 1;
+  --scale-round-x: 1px;
+  --scale-round-y: 1px;
   --min-font-size: 1;
   --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
   --min-font-size-inv: calc(1 / var(--min-font-size));
@@ -77,11 +84,11 @@
 .status {
   padding: 16px;
   font-size: 0.875rem;
-  color: var(--color-muted-text, #94877c);
+  color: var(--text-muted);
 }
 
 .error {
   padding: 16px;
   font-size: 0.875rem;
-  color: #b91c1c;
+  color: var(--accent-ink);
 }

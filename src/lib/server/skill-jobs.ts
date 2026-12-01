@@ -73,10 +73,23 @@ export async function runSkillJob<T>(storage: VaultStorage, key: string, work: (
     const active: Active = { listeners: new Set(), promise: Promise.resolve() }
     jobs(storage).set(key, active)
     let writes = Promise.resolve()
-    const persist = () => {
+    const persist = (terminal = false) => {
       const snapshot = JSON.stringify(job)
-      writes = writes.then(() => storage.write(skillJobPath(key), snapshot))
-      // The terminal await below handles write errors; avoid an early unhandled rejection.
+      const writeSnapshot = () => storage.write(skillJobPath(key), snapshot)
+      if (terminal) {
+        // Always execute the terminal write even if an earlier progress write failed.
+        writes = writes.then(writeSnapshot, writeSnapshot)
+      } else {
+        // Intermediate progress writes are best-effort and must never poison the
+        // serialized write chain or prevent the terminal state from persisting.
+        writes = writes.then(writeSnapshot, writeSnapshot).catch((err) => {
+          console.warn(
+            `[skill-jobs] Failed to persist progress for "${key}":`,
+            err instanceof Error ? err.message : String(err),
+          )
+        })
+      }
+      // The terminal await below handles terminal write errors; avoid an early unhandled rejection.
       void writes.catch(() => undefined)
     }
     active.promise = Promise.resolve().then(async () => {
@@ -94,7 +107,7 @@ export async function runSkillJob<T>(storage: VaultStorage, key: string, work: (
         job.status = "failed"; job.error = error instanceof Error ? error.message : String(error)
         throw error
       } finally {
-        job.ownerPid = null; job.updatedAt = new Date().toISOString(); persist()
+        job.ownerPid = null; job.updatedAt = new Date().toISOString(); persist(true)
         try { await writes } finally { jobs(storage).delete(key) }
       }
     })

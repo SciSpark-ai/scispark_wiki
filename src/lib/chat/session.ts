@@ -29,6 +29,10 @@ export interface ChatMessage {
   /** Assistant only: selected pages whose context was shortened or omitted by
    * the deterministic per-page/total context budgets. */
   truncatedPageIds?: string[]
+  /** Assistant only: deterministic system/guidance notice (never saveable as a KB query page). */
+  systemNotice?: boolean
+  /** Assistant only: structured kind for actionable empty-state notices. */
+  noticeKind?: "empty-kb" | "empty-project"
   /** Assistant only: set when the answer failed; carries the real reason. */
   error?: string
 }
@@ -134,6 +138,8 @@ function isChatMessageShape(value: unknown): value is ChatMessage {
     isOptionalBoolean(v.selectionFallback) &&
     (v.skippedPageIds === undefined || isStringArray(v.skippedPageIds)) &&
     (v.truncatedPageIds === undefined || isStringArray(v.truncatedPageIds)) &&
+    isOptionalBoolean(v.systemNotice) &&
+    (v.noticeKind === undefined || v.noticeKind === "empty-kb" || v.noticeKind === "empty-project") &&
     isOptionalString(v.error)
   )
 }

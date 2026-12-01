@@ -95,3 +95,40 @@ it("reconciles a committed Meter write whose response was lost without retaining
   expect(await new Meter(ctx.storage,()=>new Date("2030-01-01")).classificationReservationsToday()).toBe(0)
   await classifyToolIntent(ctx,input,tools);expect(provider.complete).toHaveBeenCalledTimes(1)
 })
+it("classifies ordinary chat and tools with unpriced OpenRouter/custom-URL models while reporting null cost", async () => {
+  const { ctx, tools, input } = await fixture()
+  await saveSettings(ctx.storage, {
+    ...DEFAULT_SETTINGS,
+    keys: { openrouter: "sk-or-test" },
+    tierModels: {
+      fast: { provider: "openrouter", model: "anthropic/claude-3.5-haiku" },
+      strong: { provider: "openrouter", model: "anthropic/claude-sonnet-5" },
+    },
+    dailyBudgetUsd: 5,
+  })
+  provider.id = "openrouter"
+  provider.complete.mockResolvedValue({
+    text: "", json: { kind: "chat", toolIds: [] },
+    usage: { inputTokens: 25, outputTokens: 10 }, provider: "openrouter", model: "anthropic/claude-3.5-haiku", stopReason: "stop",
+  })
+  expect(await classifyToolIntent(ctx, { ...input, question: "Tell me about attention mechanisms" }, tools)).toEqual({ kind: "chat", toolIds: [] })
+  expect(provider.complete).toHaveBeenCalledTimes(1)
+  const [row] = await classificationRecords(ctx.storage)
+  expect(row.state).toBe("known")
+  expect(row.reservedUsd).toBeNull()
+  expect(row.costUsd).toBeNull()
+  const meter = new Meter(ctx.storage)
+  expect(await meter.spendingToday()).toEqual({ totalUsd: null, knownUsd: 0, unpricedCount: 1 })
+  expect(await meter.classificationReservationsToday()).toBe(0)
+  // Still enforces daily budget when already reached
+  await saveSettings(ctx.storage, {
+    ...DEFAULT_SETTINGS,
+    keys: { openrouter: "sk-or-test" },
+    tierModels: {
+      fast: { provider: "openrouter", model: "anthropic/claude-3.5-haiku" },
+      strong: { provider: "openrouter", model: "anthropic/claude-sonnet-5" },
+    },
+    dailyBudgetUsd: 0,
+  })
+  await expect(classifyToolIntent(ctx, { ...input, operationId: randomUUID() }, tools)).rejects.toThrow(/budget/i)
+})

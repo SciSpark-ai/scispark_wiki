@@ -773,6 +773,67 @@ describe("runTrendingBoard", () => {
     expect(breakoutRequest.topicId).toBeUndefined()
     expect(breakoutRequest.toDate).toBe(WINDOWS.recent.toDate)
     expect(breakoutRequest.fromDate < WINDOWS.recent.fromDate).toBe(true)
+    expect(breakoutRequest.limit).toBe(25)
+    expect(breakoutRequest.excludeAnomalousCitations).toBe(true)
+  })
+
+  it("breakouts filter out retracted, non-research types, and predating-year records before taking top 5", async () => {
+    const storage = new MemoryVaultStorage()
+    await seedAnchors(storage, [NEURO])
+    const corpus: FakeWork[] = [
+      { topicId: "T99", fieldId: NEURO.id, record: paper({ title: "Retracted study", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 5000, isRetracted: true }) },
+      { topicId: "T99", fieldId: NEURO.id, record: paper({ title: "Neuroscience handbook", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 4000, publicationTypes: ["book"] }) },
+      { topicId: "T99", fieldId: NEURO.id, record: paper({ title: "Benchmark dataset", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 3000, publicationTypes: ["dataset"] }) },
+      { topicId: "T99", fieldId: NEURO.id, record: paper({ title: "Misdated classic", date: WINDOWS.recent.fromDate, year: 2012, citationCount: 2000, publicationTypes: ["article"] }) },
+      { topicId: "T99", fieldId: NEURO.id, record: paper({ title: "Clean breakout paper", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 25, publicationTypes: ["article"] }) },
+    ]
+    const provider = new MockProvider([structured(BRIEFS_ONE)])
+    const board = await runTrendingBoard(
+      storage,
+      baseOpts({ topWorksFn: topWorksFnFor(corpus), providerOverride: { strong: provider } }),
+    )
+    expect(board.breakouts.map((b) => b.record.title)).toEqual(["Clean breakout paper"])
+  })
+
+  it("re-derives non-overridden anchors when the user's Profile interests change instead of staying locked on CS", async () => {
+    const storage = new MemoryVaultStorage()
+    // Initial run derives Computer Science for an ML interest and stores its fingerprint.
+    const provider = new MockProvider([
+      structured({ topics: [{ key: "T1", why: "w" }], crossDisciplineNote: "n" }),
+      structured(BRIEFS_ONE),
+    ])
+    const spec: GroupSpec = {
+      ...ONE_DISCIPLINE,
+      "Computer Science": ONE_DISCIPLINE.Neuroscience,
+    }
+    const first = await runTrendingBoard(
+      storage,
+      baseOpts({
+        fields: [{ slug: "compilers", label: "compilers" }],
+        fieldGroupFn: async () => [{ key: CS.id, label: CS.label, count: 500 }],
+        topicGroupFn: topicGroupFnFor(spec),
+        countFn: countFnFor(spec),
+        providerOverride: { strong: provider },
+      }),
+    )
+    expect(first.anchors).toEqual([CS])
+    expect((await loadTrendingSettings(storage)).derivedFromFingerprint).toBe("compilers")
+
+    // Later the user updates Profile interests to Neuroscience: anchors automatically re-derive.
+    const second = await runTrendingBoard(
+      storage,
+      baseOpts({
+        fields: [{ slug: "neuroscience", label: "Neuroscience" }],
+        fieldGroupFn: async () => [{ key: CS.id, label: CS.label, count: 9999 }],
+        topicGroupFn: topicGroupFnFor(spec),
+        countFn: countFnFor(spec),
+        providerOverride: { strong: provider },
+      }),
+    )
+    expect(second.anchors).toEqual([NEURO])
+    const stored = await loadTrendingSettings(storage)
+    expect(stored.anchors).toEqual([NEURO])
+    expect(stored.derivedFromFingerprint).toBe("neuroscience")
   })
 
   it("refuses an old custom scope instead of silently mapping it to a field", async () => {
@@ -1024,6 +1085,36 @@ describe("dataError — the deterministic layer fails honestly too", () => {
     expect(board.surveyError).toBeTruthy()
     expect(board.dataError).toBeUndefined()
     expect(board.topics.map((t) => t.key)).toEqual(["T1", "T2"]) // numbers unaffected
+  })
+
+  it("H12: does NOT overwrite an existing healthy cached board when every OpenAlex lookup fails", async () => {
+    const storage = new MemoryVaultStorage()
+    await seedAnchors(storage, [NEURO])
+    const provider = new MockProvider([structured(BRIEFS_ONE)])
+
+    // First run populates a healthy board on disk.
+    const healthy = await runTrendingBoard(storage, baseOpts({ providerOverride: { strong: provider } }))
+    expect(healthy.topics).toHaveLength(2)
+    expect(healthy.breakouts.length).toBeGreaterThan(0)
+
+    // Subsequent run hits a total OpenAlex outage (all topic grouping + breakout lookups fail).
+    const outage = await runTrendingBoard(
+      storage,
+      baseOpts({
+        topicGroupFn: async () => { throw new Error("openalex 503") },
+        topWorksFn: async () => { throw new Error("openalex 503") },
+        providerOverride: { strong: provider },
+      }),
+    )
+    expect(outage.topics).toEqual([])
+    expect(outage.breakouts).toEqual([])
+    expect(outage.dataError).toContain("openalex 503")
+
+    // The healthy cached board on disk must survive untouched.
+    const persisted = await loadBoard(storage)
+    expect(persisted?.topics.map((t) => t.key)).toEqual(["T1", "T2"])
+    expect(persisted?.breakouts.length).toBe(healthy.breakouts.length)
+    expect(persisted?.dataError).toBeUndefined()
   })
 })
 

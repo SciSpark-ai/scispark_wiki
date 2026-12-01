@@ -7,6 +7,9 @@ export interface TrackedField {
 
 export const MAX_TRACKED_FIELDS = 3
 
+/** Dispatched on `window` when TrendingFieldsCard saves, so /trending reacts immediately. */
+export const TRENDING_SETTINGS_CHANGED_EVENT = "scispark-trending-settings-changed"
+
 /**
  * Upper bound on a tracked field's label length. Free-text onboarding answers
  * can be arbitrarily long; a field label doubles as an OpenAlex query, so keep
@@ -16,22 +19,23 @@ export const MAX_FIELD_LABEL_LEN = 60
 
 export function slugify(label: string): string {
   return label
+    .normalize("NFKC")
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/[^\p{L}\p{N}]+/gu, "-")
     .replace(/^-+|-+$/g, "")
 }
 
 /**
  * Splits free-text topic input (a bullet, an onboarding answer) into discrete
- * topic labels. Splits on newlines, commas, and semicolons; trims; strips a
- * leading list conjunction ("and X"); drops blanks; dedups by slug. Preserves
- * the user's wording (no truncation) — callers that need short labels truncate
- * separately. Pure.
+ * topic labels. Splits on newlines, commas, and semicolons (including CJK
+ * separators); trims; strips a leading list conjunction ("and X"); drops
+ * blanks; dedups by slug. Preserves the user's wording (no truncation) —
+ * callers that need short labels truncate separately. Pure.
  */
 export function splitTopics(raw: string): string[] {
   const seen = new Set<string>()
   const out: string[] = []
-  for (const piece of raw.split(/[\n,;]+/)) {
+  for (const piece of raw.split(/[\n,;，；、]+/)) {
     const label = piece.trim().replace(/^and\s+/i, "").trim()
     if (label.length === 0) continue
     const slug = slugify(label)

@@ -1,5 +1,8 @@
-import { describe, it, expect } from "vitest"
+import { describe, it, expect, vi } from "vitest"
 import { renderToStaticMarkup } from "react-dom/server"
+import * as timelineMod from "@/lib/viz/timeline"
+import * as authorsMod from "@/lib/viz/authors"
+import * as citationsMod from "@/lib/viz/citations"
 import VizWorkspace from "../VizWorkspace"
 import { FilterBar } from "../FilterBar"
 import { filterOptions, EMPTY_FILTERS, type VizFilters } from "@/lib/viz/filter"
@@ -120,5 +123,106 @@ describe("FilterBar", () => {
     const html = renderToStaticMarkup(<FilterBar options={options} filters={EMPTY_FILTERS} onChange={NOOP} />)
     expect(options.types).toContain("query")
     expect(html).toContain("Saved answer")
+  })
+
+  it("shows Clear filters and Reset year controls when filters are active, and omits range sliders when min === max", () => {
+    const singleYearBundle = bundleOf([page("wiki/papers/p1", fm("paper", "Paper One", { year: 2026 }))])
+    const singleYearOpts = filterOptions(singleYearBundle)
+    const singleYearHtml = renderToStaticMarkup(
+      <FilterBar options={singleYearOpts} filters={EMPTY_FILTERS} onChange={NOOP} />,
+    )
+    expect(singleYearHtml).toContain("2026")
+    expect(singleYearHtml).not.toContain('type="range"')
+    expect(singleYearHtml).not.toContain("Clear filters")
+
+    const multiYearBundle = bundleOf([
+      page("wiki/papers/p1", fm("paper", "Paper One", { year: 2022 })),
+      page("wiki/papers/p2", fm("paper", "Paper Two", { year: 2026 })),
+    ])
+    const multiOpts = filterOptions(multiYearBundle)
+    const activeFilters: VizFilters = { types: [], tags: [], yearRange: { min: 2024, max: null } }
+    const activeHtml = renderToStaticMarkup(
+      <FilterBar options={multiOpts} filters={activeFilters} onChange={NOOP} />,
+    )
+    expect(activeHtml).toContain('type="range"')
+    expect(activeHtml).toContain("Reset year")
+    expect(activeHtml).toContain("Clear filters")
+  })
+
+  it("renders the research direction selector only when projects exist and enables Clear filters when scoped", () => {
+    const bundle = bundleOf([
+      page("wiki/papers/p1", fm("paper", "Paper One", { projects: ["proj-1"] })),
+    ])
+    const options = filterOptions(bundle)
+
+    const withoutProjects = renderToStaticMarkup(
+      <FilterBar options={options} filters={EMPTY_FILTERS} onChange={NOOP} />,
+    )
+    expect(withoutProjects).not.toContain("All directions")
+
+    const projects = [
+      { id: "proj-1", title: "Sparse Attention" },
+      { id: "proj-2", title: "Auditory Biomarkers" },
+    ]
+    const withProjects = renderToStaticMarkup(
+      <FilterBar
+        options={options}
+        filters={{ ...EMPTY_FILTERS, projectId: "proj-1" }}
+        onChange={NOOP}
+        projects={projects}
+      />,
+    )
+    expect(withProjects).toContain("All directions")
+    expect(withProjects).toContain("Sparse Attention")
+    expect(withProjects).toContain("Auditory Biomarkers")
+    expect(withProjects).toContain("Clear filters")
+  })
+
+  it("scopes VizWorkspace immediately when initialProjectId excludes pages", () => {
+    const bundle = bundleOf([
+      page("wiki/papers/p1", fm("paper", "Paper One", { projects: ["proj-1"] })),
+    ])
+    const html = renderToStaticMarkup(
+      <VizWorkspace
+        bundle={bundle}
+        refsByPageId={null}
+        citationFetchState="idle"
+        onFetchCitations={NOOP}
+        onRecompute={NOOP}
+        busy={false}
+        projects={[{ id: "proj-1", title: "Sparse Attention" }, { id: "proj-2", title: "Empty Track" }]}
+        initialProjectId="proj-2"
+      />,
+    )
+    expect(html).toContain("No pages match these filters")
+    expect(html).toContain("Clear filters")
+  })
+})
+
+describe("VizWorkspace lazy lens derivation", () => {
+  it("only derives the active graph lens on initial render instead of computing all 4 lenses eagerly", () => {
+    const timelineSpy = vi.spyOn(timelineMod, "deriveTimeline")
+    const authorsSpy = vi.spyOn(authorsMod, "deriveAuthorNetwork")
+    const citationsSpy = vi.spyOn(citationsMod, "deriveCitationFlow")
+    try {
+      const bundle = bundleOf([page("wiki/papers/p1", fm("paper", "Paper One", { year: 2024 }))])
+      renderToStaticMarkup(
+        <VizWorkspace
+          bundle={bundle}
+          refsByPageId={new Map()}
+          citationFetchState="done"
+          onFetchCitations={NOOP}
+          onRecompute={NOOP}
+          busy={false}
+        />,
+      )
+      expect(timelineSpy).not.toHaveBeenCalled()
+      expect(authorsSpy).not.toHaveBeenCalled()
+      expect(citationsSpy).not.toHaveBeenCalled()
+    } finally {
+      timelineSpy.mockRestore()
+      authorsSpy.mockRestore()
+      citationsSpy.mockRestore()
+    }
   })
 })

@@ -8,6 +8,7 @@ import { CitationChips } from "../CitationChips"
 import { MessageBubble } from "../MessageBubble"
 import { MessageList } from "../MessageList"
 import { Composer } from "../Composer"
+import { ChatOptionsMenu } from "../ChatOptionsMenu"
 import { SourcesToggle } from "../SourcesToggle"
 import { LEGACY_REVIEW_INTRO, REVIEW_INTRO } from "@/lib/chat/blocks"
 
@@ -273,6 +274,54 @@ describe("MessageBubble", () => {
     act(() => save.dispatchEvent(new MouseEvent("click", { bubbles: true })))
     expect(onSave).toHaveBeenCalledTimes(1)
   })
+
+  it("hides Save to knowledge base and shows Find papers + Home Feed actions on an empty-kb systemNotice", () => {
+    const onFindPapers = vi.fn()
+    const message = assistantMessage({
+      content: "Your knowledge base is empty, so there is nothing saved for me to answer from yet.",
+      systemNotice: true,
+      noticeKind: "empty-kb",
+    })
+    const { host } = mount(
+      <MessageBubble
+        message={message}
+        pageTitleById={PAGE_TITLES}
+        onSave={() => {}}
+        saving={false}
+        onFindPapers={onFindPapers}
+      />,
+    )
+    expect(host.textContent).not.toContain("Save to knowledge base")
+    const findBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Find papers for this question")!
+    expect(findBtn).toBeTruthy()
+    expect(host.querySelector('a[href="/"]')?.textContent).toContain("Home Feed")
+    act(() => findBtn.click())
+    expect(onFindPapers).toHaveBeenCalledTimes(1)
+  })
+
+  it("defensively hides Save to knowledge base on legacy empty-kb notices without systemNotice", () => {
+    const legacy = assistantMessage({
+      content: "Your knowledge base is empty, so there is nothing for me to answer from yet. Search for papers on /papers and save one — then ask me again.",
+    })
+    const html = renderToStaticMarkup(
+      <MessageBubble message={legacy} pageTitleById={PAGE_TITLES} onSave={() => {}} saving={false} />,
+    )
+    expect(html).not.toContain("Save to knowledge base")
+    expect(html).toMatch(/<a[^>]+href="\/"/)
+  })
+
+  it("hides Save to knowledge base on an empty-project systemNotice", () => {
+    const notice = assistantMessage({
+      content: "Project has no members yet.",
+      systemNotice: true,
+      noticeKind: "empty-project",
+    })
+    const html = renderToStaticMarkup(
+      <MessageBubble message={notice} pageTitleById={PAGE_TITLES} onSave={() => {}} saving={false} />,
+    )
+    expect(html).not.toContain("Save to knowledge base")
+    expect(html).not.toContain("Find papers for this question")
+  })
 })
 
 describe("MessageList", () => {
@@ -317,6 +366,60 @@ describe("MessageList", () => {
     expect(saveButtons).toHaveLength(2)
     act(() => saveButtons[1].dispatchEvent(new MouseEvent("click", { bubbles: true })))
     expect(onSaveMessage).toHaveBeenCalledWith(1)
+  })
+
+  it("wires empty-kb Find papers CTA to the preceding user question", () => {
+    const onFindPapers = vi.fn()
+    const messages: ChatMessage[] = [
+      { role: "user", content: "What does EEG show about speech tracking?" },
+      assistantMessage({ content: "Your knowledge base is empty.", systemNotice: true, noticeKind: "empty-kb" }),
+    ]
+    const { host } = mount(
+      <MessageList
+        messages={messages}
+        pageTitleById={{}}
+        onSaveMessage={() => {}}
+        savingIndex={null}
+        onFindPapers={onFindPapers}
+      />,
+    )
+    const findBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Find papers for this question")!
+    act(() => findBtn.click())
+    expect(onFindPapers).toHaveBeenCalledWith("What does EEG show about speech tracking?")
+  })
+})
+
+describe("ChatOptionsMenu", () => {
+  it("closes on outside click, Escape, and option selection while staying open on inside click", () => {
+    const { host } = mount(
+      <div>
+        <button type="button" id="outside">Outside</button>
+        <ChatOptionsMenu>
+          <div>
+            <button type="button" id="stay">Inside non-closing</button>
+            <button type="button" id="choose" data-close-options>Choose option</button>
+          </div>
+        </ChatOptionsMenu>
+      </div>,
+    )
+    const details = host.querySelector("details")!
+    const summary = host.querySelector("summary")!
+
+    act(() => { details.open = true })
+    act(() => host.querySelector<HTMLButtonElement>("#stay")!.click())
+    expect(details.open).toBe(true)
+
+    act(() => host.querySelector<HTMLButtonElement>("#outside")!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })))
+    expect(details.open).toBe(false)
+
+    act(() => { details.open = true })
+    act(() => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })) })
+    expect(details.open).toBe(false)
+    expect(document.activeElement).toBe(summary)
+
+    act(() => { details.open = true })
+    act(() => host.querySelector<HTMLButtonElement>("#choose")!.click())
+    expect(details.open).toBe(false)
   })
 })
 
@@ -397,6 +500,21 @@ describe("Composer", () => {
     })
     expect(onSubmit).toHaveBeenCalledTimes(1)
   })
+
+  it("disables submit without locking the textarea when submitDisabled is true", () => {
+    const onSubmit = vi.fn()
+    const { host } = mount(
+      <Composer value="Find papers" onChange={() => {}} onSubmit={onSubmit} busy={false} submitDisabled={true} />,
+    )
+    const textarea = host.querySelector("textarea")!
+    const button = host.querySelector("button")!
+    expect(textarea.disabled).toBe(false)
+    expect(button.disabled).toBe(true)
+    act(() => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
+    })
+    expect(onSubmit).not.toHaveBeenCalled()
+  })
 })
 
 describe("SourcesToggle", () => {
@@ -415,6 +533,12 @@ describe("SourcesToggle", () => {
     const html = renderToStaticMarkup(<SourcesToggle value={false} onChange={() => {}} />)
     const text = html.replace(/<[^>]+>/g, " ")
     expect(text).toMatch(/paper/i)
+  })
+
+  it("can omit the explanatory copy in a compact options menu", () => {
+    const html = renderToStaticMarkup(<SourcesToggle compact value={false} onChange={() => {}} />)
+    expect(html).toMatch(/Saved papers only/i)
+    expect(html).not.toMatch(/Exclude notes/i)
   })
 
   it("calls onChange with the new value when toggled", () => {
@@ -459,4 +583,35 @@ it("keeps technical choice identity in a sibling disclosure instead of the choic
   expect(host.querySelector("button")!.textContent).not.toContain(tool.version)
   expect(host.querySelector("button details")).toBeNull()
   expect(host.querySelector("details")!.textContent).toContain(tool.digest)
+})
+
+it("clears the cached request on any non-409 error so the user can choose an alternative tool", async () => {
+  const remote = await import("@/lib/extensions/client")
+  const { ToolChoiceBlock } = await import("../ToolChoiceBlock")
+  const toolA = { packageId: "fixture.a", skillId: "review", version: "1", digest: "a".repeat(64) }
+  const toolB = { packageId: "fixture.b", skillId: "review", version: "1", digest: "b".repeat(64) }
+  const choose = vi.spyOn(remote, "chooseToolRemote")
+    .mockRejectedValueOnce(new Error("Temporary server error"))
+    .mockResolvedValueOnce({ id: "run_b", tool: toolB } as never)
+  const onSelected = vi.fn()
+  const choice = {
+    id: "11111111-1111-4111-8111-111111111111",
+    prompt: "Choose a tool",
+    candidates: [
+      { tool: toolA, name: "Tool A", source: "Fixture A", distinction: "First" },
+      { tool: toolB, name: "Tool B", source: "Fixture B", distinction: "Second" },
+    ],
+  }
+  try {
+    const { host } = mount(<ToolChoiceBlock choice={choice} onSelected={onSelected} />)
+    const buttons = Array.from(host.querySelectorAll("button"))
+    await act(async () => { buttons[0].click() })
+    expect(host.textContent).toContain("Temporary server error")
+    await act(async () => { buttons[1].click() })
+    expect(choose).toHaveBeenNthCalledWith(1, choice.id, toolA, choice.id)
+    expect(choose).toHaveBeenNthCalledWith(2, choice.id, toolB, choice.id)
+    expect(onSelected).toHaveBeenCalledWith(toolB)
+  } finally {
+    choose.mockRestore()
+  }
 })

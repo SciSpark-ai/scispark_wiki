@@ -368,4 +368,95 @@ describe("RealFeedCard (SP2 Task 12 redesign)", () => {
     act(() => root.unmount())
     host.remove()
   })
+
+  it("renders grounded whyMatch, evidence quote, and venue tier instead of a canned template", async () => {
+    const { host, root } = mount()
+    const item = itemFor({
+      ranking: {
+        version: "weighted-v2",
+        relevance: 92,
+        recency: 88,
+        venue: {
+          score: 90,
+          source: "OpenAlex",
+          metric: "OpenAlex core source (2-yr mean citedness 14.2, h-index 340)",
+          year: 2026,
+          cohort: "journal",
+          url: "https://openalex.org/sources",
+        },
+        feedbackAdjustment: 0,
+        total: 90.8,
+        assessment: {
+          index: 0,
+          question: { grade: 4, evidence: "Ear-EEG for Auditory Attention Decoding" },
+          topic: { grade: 4, evidence: "We study ear-EEG." },
+          approach: { grade: null, evidence: "" },
+          matches: [{ topic: "ear-eeg", evidence: "We study ear-EEG." }],
+          excluded: false,
+          whyMatch: "Tests wearable ear-EEG decoding directly matching your auditory attention interest.",
+        },
+        matchedTopics: ["ear-eeg"],
+        dateStatus: "recent",
+        confidence: "abstract",
+        sources: ["openalex"],
+        queries: ["ear-eeg"],
+      },
+    })
+    await act(async () => root.render(<RealFeedCard item={item} storage={new MemoryVaultStorage()} saved={false} onSave={() => {}} />))
+
+    expect(host.textContent).toContain("Tests wearable ear-EEG decoding directly matching your auditory attention interest.")
+    expect(host.textContent).toContain("Ear-EEG for Auditory Attention Decoding")
+    expect(host.textContent).toContain("Established venue: OpenAlex core source")
+    expect(host.textContent).not.toContain("Selected for your interest in")
+
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it("exposes a real title link and does not hijack Cmd/Ctrl-click, text selection, or saveError clicks", async () => {
+    mockSavePaper.mockRejectedValueOnce(new Error("Vault disk full"))
+    const { host, root } = mount()
+    await act(async () => root.render(<RealFeedCard item={itemFor()} storage={new MemoryVaultStorage()} saved={false} onSave={() => {}} />))
+
+    const titleLink = host.querySelector("h3 a") as HTMLAnchorElement | null
+    expect(titleLink).not.toBeNull()
+    expect(titleLink!.getAttribute("href")).toBe(`/paper/${paperSlug(PAPER)}`)
+
+    const cardRoot = host.firstElementChild as HTMLElement
+
+    // Cmd-click / Ctrl-click / middle-click on card should not hijack the current tab.
+    await act(async () => {
+      cardRoot.dispatchEvent(new MouseEvent("click", { bubbles: true, metaKey: true }))
+      cardRoot.dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: true }))
+      cardRoot.dispatchEvent(new MouseEvent("click", { bubbles: true, button: 1 }))
+    })
+    expect(pushMock).not.toHaveBeenCalled()
+
+    // Active text selection must not trigger navigation.
+    const getSelectionSpy = vi.spyOn(window, "getSelection").mockReturnValue({
+      toString: () => "Auditory Attention",
+    } as Selection)
+    try {
+      await act(async () => {
+        cardRoot.dispatchEvent(new MouseEvent("click", { bubbles: true }))
+      })
+      expect(pushMock).not.toHaveBeenCalled()
+    } finally {
+      getSelectionSpy.mockRestore()
+    }
+
+    // Trigger saveError and confirm clicking the alert does not navigate away.
+    const saveButton = host.querySelector('button[aria-label="Save"]') as HTMLButtonElement
+    await act(async () => { saveButton.click() })
+    await act(async () => {})
+    const alert = host.querySelector('[role="alert"]') as HTMLElement | null
+    expect(alert?.textContent).toContain("Vault disk full")
+    await act(async () => {
+      alert!.dispatchEvent(new MouseEvent("click", { bubbles: true }))
+    })
+    expect(pushMock).not.toHaveBeenCalled()
+
+    act(() => root.unmount())
+    host.remove()
+  })
 })

@@ -84,4 +84,64 @@ describe("server-owned skill jobs", () => {
     expect(await readSkillJob(storage, "ingest:paper")).toMatchObject({ status: "interrupted" })
     expect((await readSkillJob(storage, "ingest:paper"))?.error).toContain("not retried")
   })
+
+  it("does not let an intermediate progress write failure poison the terminal write chain", async () => {
+    const storage = new MemoryVaultStorage()
+    const path = skillJobPath("ingest:flaky")
+    const originalWrite = storage.write.bind(storage)
+    let jobWriteCount = 0
+    vi.spyOn(storage, "write").mockImplementation(async (p, content) => {
+      if (p === path) {
+        jobWriteCount += 1
+        // Write #1 is initial "running" state; fail Write #2 (intermediate progress write).
+        if (jobWriteCount === 2) throw new Error("transient disk error")
+      }
+      return originalWrite(p, content)
+    })
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+
+    const result = await runSkillJob(storage, "ingest:flaky", async (emit) => {
+      emit({ type: "progress", phase: "step-1" })
+      emit({ type: "progress", phase: "step-2" })
+      return { ok: true }
+    })
+
+    expect(result).toEqual({ ok: true })
+    expect(warnSpy).toHaveBeenCalled()
+    expect(await readSkillJob(storage, "ingest:flaky")).toMatchObject({
+      status: "completed",
+      ownerPid: null,
+      result: { ok: true },
+    })
+    warnSpy.mockRestore()
+  })
+
+  it("persists terminal failure and preserves original work error after an intermediate progress write failure", async () => {
+    const storage = new MemoryVaultStorage()
+    const path = skillJobPath("ingest:flaky-fail")
+    const originalWrite = storage.write.bind(storage)
+    let jobWriteCount = 0
+    vi.spyOn(storage, "write").mockImplementation(async (p, content) => {
+      if (p === path) {
+        jobWriteCount += 1
+        if (jobWriteCount === 2) throw new Error("transient progress write error")
+      }
+      return originalWrite(p, content)
+    })
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+
+    await expect(
+      runSkillJob(storage, "ingest:flaky-fail", async (emit) => {
+        emit({ type: "progress", phase: "step-1" })
+        throw new Error("actual skill failure")
+      }),
+    ).rejects.toThrow("actual skill failure")
+
+    expect(await readSkillJob(storage, "ingest:flaky-fail")).toMatchObject({
+      status: "failed",
+      ownerPid: null,
+      error: "actual skill failure",
+    })
+    warnSpy.mockRestore()
+  })
 })

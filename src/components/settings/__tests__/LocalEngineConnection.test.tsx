@@ -154,4 +154,41 @@ describe("local model selection", () => {
     expect(host.textContent).toContain("Saved models: gpt-5.6-sol (analysis) · gpt-5.6-luna (quick steps)")
     expect(fetch).not.toHaveBeenCalled()
   })
+
+  it("renders a collapsible Details disclosure for non-ready diagnostic details and hides it when ready", async () => {
+    checkEngine.mockResolvedValue({
+      engine: "claude-code",
+      state: "signed-out",
+      version: "2.2.0",
+      message: "Sign in with your subscription using claude auth login.",
+      detail: "exit 0; loggedIn=true, authMethod=api_key",
+    })
+    await mount("claude-code")
+    const details = host.querySelector("details")
+    expect(details).not.toBeNull()
+    expect(details?.open).toBe(false)
+    expect(details?.querySelector("summary")?.textContent).toBe("Details")
+    expect(details?.textContent).toContain("loggedIn=true, authMethod=api_key")
+
+    // Ready status omits Details disclosure
+    checkEngine.mockResolvedValue({
+      engine: "claude-code",
+      state: "ready",
+      version: "2.2.0",
+      message: "Claude Code is signed in.",
+    })
+    await act(async () => button("Check connection").click())
+    expect(host.querySelector("details")).toBeNull()
+  })
+
+  it("lets the user clear the timeout input without snapping to 0 while typing", async () => {
+    await mount("claude-code", { ...DEFAULT_ENGINES, kind: "claude-code", timeoutSeconds: 180 })
+    const input = host.querySelector('input[aria-label="Timeout per request (seconds)"]') as HTMLInputElement
+    enter("Timeout per request (seconds)", "")
+    expect(input.value).toBe("")
+    expect(button("Save models").disabled).toBe(true)
+    enter("Timeout per request (seconds)", "120")
+    expect(input.value).toBe("120")
+    expect(button("Save models").disabled).toBe(false)
+  })
 })

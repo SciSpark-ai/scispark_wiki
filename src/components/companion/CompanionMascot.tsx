@@ -75,6 +75,8 @@ export function CompanionMascot() {
   }, [current?.expiresAt, dismiss]);
 
   function handleMascotClick() {
+    window.getSelection()?.removeAllRanges();
+    document.dispatchEvent(new Event("scispark-dismiss-selection"));
     setChatOpen((open) => !open);
     setBubbleOpen(false);
   }

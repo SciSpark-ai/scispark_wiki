@@ -21,6 +21,7 @@ export interface EngineStatus {
   state: "ready" | "missing" | "signed-out" | "unsupported" | "unavailable"
   version?: string
   message: string
+  detail?: string
   models?: EngineModel[]
   modelsError?: string
 }
