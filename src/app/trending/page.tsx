@@ -49,6 +49,7 @@ function formatUpdated(iso: string): string {
 export default function TrendingPage() {
   const [state, setState] = useState<State>({ status: "loading" })
   const [refreshing, setRefreshing] = useState(false)
+  const [toolDisabled, setToolDisabled] = useState(false)
   const [enablingTool, setEnablingTool] = useState(false)
   const [enableError, setEnableError] = useState<string | null>(null)
   // Refresh outcome is tracked separately from `state` so a failed refresh
@@ -63,10 +64,16 @@ export default function TrendingPage() {
   const started = useRef(false)
   const startedHere = useRef(false)
   const refreshingRef = useRef(false)
+  const toolDisabledRef = useRef(false)
   const refreshGenRef = useRef(0)
   const queuedSettingsRef = useRef<TrendingSettings | null | undefined>(undefined)
   const mountedRef = useRef(true)
   const openSettingsModal = useUIStore((s) => s.openSettingsModal)
+
+  const updateToolDisabled = useCallback((disabled: boolean) => {
+    toolDisabledRef.current = disabled
+    setToolDisabled(disabled)
+  }, [])
 
   useEffect(() => {
     mountedRef.current = true
@@ -110,6 +117,7 @@ export default function TrendingPage() {
                 }
               })
               if (mountedRef.current && refreshGenRef.current === gen) {
+                updateToolDisabled(false)
                 const isTotalOutage =
                   dashboard.topics.length === 0 && dashboard.breakouts.length === 0 && Boolean(dashboard.dataError)
                 if (isTotalOutage) {
@@ -125,7 +133,8 @@ export default function TrendingPage() {
           if (mountedRef.current && refreshGenRef.current === gen) {
             const message = err instanceof Error ? err.message : String(err)
             if (isDisabledToolMessage(message)) {
-              setState({ status: "disabled" })
+              updateToolDisabled(true)
+              setState((prev) => (prev.status === "ready" ? prev : { status: "disabled" }))
               setRefreshError(null)
               break
             }
@@ -151,7 +160,7 @@ export default function TrendingPage() {
         setRefreshingDiscipline(null)
       }
     }
-  }, [])
+  }, [updateToolDisabled])
 
   const refresh = useCallback(() => runRefresh(), [runRefresh])
 
@@ -165,7 +174,9 @@ export default function TrendingPage() {
         enabled: true,
       })
       if (!mountedRef.current) return
-      setState({ status: "loading" })
+      updateToolDisabled(false)
+      window.dispatchEvent(new Event("scispark-tools-changed"))
+      setState((prev) => (prev.status === "ready" ? prev : { status: "loading" }))
       await runRefresh()
     } catch (err) {
       if (mountedRef.current) {
@@ -174,7 +185,7 @@ export default function TrendingPage() {
     } finally {
       if (mountedRef.current) setEnablingTool(false)
     }
-  }, [runRefresh])
+  }, [runRefresh, updateToolDisabled])
 
   useEffect(() => {
     if (started.current) return
@@ -182,16 +193,16 @@ export default function TrendingPage() {
     const controller = new AbortController()
     ;(async () => {
       try {
-        const library = await listToolsRemote().catch(() => null)
+        const [library, vault] = await Promise.all([
+          listToolsRemote().catch(() => null),
+          getOpenVault(),
+        ])
         if (controller.signal.aborted) return
         const trendingTool = library?.tools.find(
           (t) => t.ref.packageId === "scispark.builtin" && t.ref.skillId === "trending",
         )
-        if (trendingTool && !trendingTool.enabled) {
-          setState({ status: "disabled" })
-          return
-        }
-        const vault = await getOpenVault()
+        const isDisabled = Boolean(trendingTool && !trendingTool.enabled)
+        updateToolDisabled(isDisabled)
         const [tSettings, userModel, cached] = await Promise.all([
           loadTrendingSettingsRemote(),
           readUserModel(vault),
@@ -201,7 +212,7 @@ export default function TrendingPage() {
         if (controller.signal.aborted) return
         setAnchorsOverridden(tSettings.anchorsOverridden)
         if (fields.length === 0 && tSettings.anchors.length === 0) {
-          setState({ status: "empty" })
+          setState({ status: isDisabled ? "disabled" : "empty" })
           return
         }
         // An EMPTY stored anchor list means "not derived yet" — there is
@@ -209,6 +220,14 @@ export default function TrendingPage() {
         const needsRederivation = tSettings.anchors.length > 0 && shouldRederiveAnchors(tSettings, fields.map((f) => f.label))
         const scopeStale =
           needsRederivation || (cached !== null && tSettings.anchors.length > 0 && !anchorsMatchBoard(cached, tSettings.anchors))
+        // Always preserve and display a valid cached board even if the Trending
+        // tool is currently disabled (per README: disabling a tool never hides
+        // saved views). Only show the full-page Enable card upfront when no
+        // cached board exists to display.
+        if (!cached && isDisabled) {
+          setState({ status: "disabled" })
+          return
+        }
         if (cached && !scopeStale) setState({ status: "ready", dashboard: cached })
         let restored = false
         await observeSkillJob("trending", job => {
@@ -236,10 +255,10 @@ export default function TrendingPage() {
         if (cached && !scopeStale) {
           // Stale-while-revalidate: show the cached board immediately —
           // fresh or stale — so the leaderboard never disappears. A stale
-          // cache then triggers a background refresh; the Refresh button's own
-          // `refreshing` spinner is the in-progress indicator.
+          // cache then triggers a background refresh (unless Trending is off);
+          // the Refresh button's own `refreshing` spinner is the in-progress indicator.
           setState({ status: "ready", dashboard: cached })
-          if (isStale(cached, tSettings.cadence, new Date())) {
+          if (!isDisabled && isStale(cached, tSettings.cadence, new Date())) {
             await runRefresh(tSettings)
           }
         } else {
@@ -260,7 +279,7 @@ export default function TrendingPage() {
       }
     })()
     return () => { controller.abort(); started.current = false }
-  }, [runRefresh])
+  }, [runRefresh, updateToolDisabled])
 
   useEffect(() => {
     let active = true
@@ -282,7 +301,7 @@ export default function TrendingPage() {
           queuedSettingsRef.current = undefined
           setRefreshing(false)
           setRefreshingDiscipline(null)
-          setState({ status: "empty" })
+          setState({ status: toolDisabledRef.current ? "disabled" : "empty" })
           return
         }
         const needsRederivation = tSettings.anchors.length > 0 && shouldRederiveAnchors(tSettings, fields.map((f) => f.label))
@@ -290,7 +309,7 @@ export default function TrendingPage() {
           needsRederivation || (cached !== null && tSettings.anchors.length > 0 && !anchorsMatchBoard(cached, tSettings.anchors))
         if (cached && !scopeStale) {
           setState({ status: "ready", dashboard: cached })
-          if (isStale(cached, tSettings.cadence, new Date())) {
+          if (!toolDisabledRef.current && isStale(cached, tSettings.cadence, new Date())) {
             await runRefresh(tSettings)
           } else {
             refreshGenRef.current += 1
@@ -298,6 +317,8 @@ export default function TrendingPage() {
             setRefreshing(false)
             setRefreshingDiscipline(null)
           }
+        } else if (!cached && toolDisabledRef.current) {
+          setState({ status: "disabled" })
         } else {
           setState({ status: "loading" })
           await runRefresh(tSettings)
@@ -388,6 +409,23 @@ export default function TrendingPage() {
       )}
       {state.status === "ready" && (
         <>
+          {toolDisabled && (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-card border border-border-warm bg-light-surface px-4 py-2.5 text-[13px] text-secondary-dark">
+              <span className="min-w-0">
+                Showing your saved Trending board. Trending refreshes are currently off for this profile.
+              </span>
+              <div className="flex items-center gap-2">
+                {enableError && (
+                  <span role="alert" className="text-[12px] text-accent-ink">
+                    {enableError}
+                  </span>
+                )}
+                <Button variant="secondary" size="sm" onClick={() => void enableTrending()} disabled={enablingTool}>
+                  {enablingTool ? "Enabling…" : "Enable Trending"}
+                </Button>
+              </div>
+            </div>
+          )}
           {refreshError && (
             <div className="mb-4">
               <LlmErrorMessage message={refreshError} />

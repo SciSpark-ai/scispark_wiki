@@ -10,6 +10,7 @@ test("wordmark has transparent negative space on both real header backgrounds", 
       for (const width of [1440, 390]) {
         await page.setViewportSize({ width, height: 900 })
         await page.goto("/onboarding")
+        await expect(page.getByRole("heading", { name: /find the work worth your attention/i })).toBeVisible()
         const logo = page.locator("[data-brand-logo]:visible").first()
         await expect(logo).toHaveAccessibleName("SciSpark")
         await expect.poll(() => page.evaluate(() => document.documentElement.dataset.theme === "dark")).toBe(theme === "dark")

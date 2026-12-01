@@ -261,7 +261,7 @@ export function renderMarkdown(markdown: string, { links = true, preserveLineBre
       const rows: string[][] = []
       while (i < lines.length && lines[i].trim().startsWith("|")) rows.push(cells(lines[i++]))
       const k = key++
-      blocks.push(<div key={`b-${k}`} className="my-4 max-w-full overflow-x-auto"><table className="w-full border-collapse text-left text-xs leading-relaxed text-espresso"><thead><tr>{headings.map((h, j) => <th key={j} className="border-b border-border-warm px-3 py-2 font-medium">{inline(h, `th-${k}-${j}`)}</th>)}</tr></thead><tbody>{rows.map((row, j) => <tr key={j}>{row.map((c, n) => <td key={n} className="max-w-[280px] border-b border-border-warm px-3 py-3 align-top">{inline(c, `td-${k}-${j}-${n}`)}</td>)}</tr>)}</tbody></table></div>)
+      blocks.push(<div key={`b-${k}`} className="my-4 max-w-full overflow-x-auto"><table className="w-full min-w-[480px] border-collapse text-left text-xs leading-relaxed text-espresso"><thead><tr>{headings.map((h, j) => <th key={j} className="border-b border-border-warm px-3 py-2 font-medium">{inline(h, `th-${k}-${j}`)}</th>)}</tr></thead><tbody>{rows.map((row, j) => <tr key={j}>{row.map((c, n) => <td key={n} className="max-w-[280px] border-b border-border-warm px-3 py-3 align-top">{inline(c, `td-${k}-${j}-${n}`)}</td>)}</tr>)}</tbody></table></div>)
       continue
     }
 

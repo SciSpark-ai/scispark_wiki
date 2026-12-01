@@ -199,3 +199,27 @@ it("prefers chat over clarify for follow-ups after search results while still ro
     }),
   ).toMatchObject({ kind: "run", tool: tools[1].ref })
 })
+
+it("still routes bare evidence comparison prompts to classifier while keeping paper-context explanations in chat", async () => {
+  const { ctx, input, classify } = await fixture()
+
+  // Bare comparison without saved-KB or recent-search context must still classify for imported comparison tools.
+  const res = await resolveToolIntent(ctx, {
+    ...input,
+    operationId: randomUUID(),
+    question: "MODULAR:choice Compare the supplied research evidence",
+  })
+  expect(res).toMatchObject({ kind: "choose" })
+  expect(classify).toHaveBeenCalledTimes(1)
+
+  // Paper-context explanations (even with a prefix label) stay in chat without calling classifier.
+  expect(
+    await resolveToolIntent(ctx, {
+      ...input,
+      operationId: randomUUID(),
+      question: "STREAMING-FIXTURE: Explain this paper.",
+      paperContext: "E2E Grounding Paper",
+    }),
+  ).toEqual({ kind: "chat" })
+  expect(classify).toHaveBeenCalledTimes(1)
+})

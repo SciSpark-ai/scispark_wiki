@@ -1,7 +1,12 @@
-import { expect, test } from "@playwright/test"
+import { expect, test, type Page } from "@playwright/test"
 import { NodeFsVaultStorage } from "../src/lib/vault/node-fs-storage"
 import { mkdir, writeFile } from "node:fs/promises"
 import { join } from "node:path"
+
+async function ensureLightMode(page: Page) {
+  const lightButton = page.getByRole("button", { name: /light mode/i })
+  if (await lightButton.isVisible()) await lightButton.click()
+}
 
 test("installed native tools keep core navigation and pinned shortcuts across layouts", async ({ page, request }, info) => {
   const { resetTools } = await import("./fixtures/modular")
@@ -37,9 +42,13 @@ test("installed native tools keep core navigation and pinned shortcuts across la
   await expect(nav.getByRole("link", { name: "Tools", exact: true })).toBeInViewport()
   await page.screenshot({ path: info.outputPath("tools-installed-collapsed.png"), fullPage: true, animations: "disabled" })
   await page.getByRole("button", { name: "Open sidebar", exact: true }).click()
+  await ensureLightMode(page)
   await page.getByRole("button", { name: /dark mode/i }).click()
-  await page.screenshot({ path: info.outputPath("tools-installed-readme-dark.png"), fullPage: true, animations: "disabled" })
-  await page.getByRole("button", { name: /light mode/i }).click()
+  try {
+    await page.screenshot({ path: info.outputPath("tools-installed-readme-dark.png"), fullPage: true, animations: "disabled" })
+  } finally {
+    await ensureLightMode(page)
+  }
   await page.setViewportSize({ width: 390, height: 844 })
   await page.getByRole("button", { name: "Open menu", exact: true }).click()
   const menu = page.getByRole("dialog", { name: "Navigation menu" })
@@ -139,8 +148,13 @@ test("Tools empty, installed, explicit local import, consent, setup and errors a
   await page.keyboard.press("Escape")
   await expect(dialog).toBeHidden()
   await page.setViewportSize({ width: 1280, height: 900 })
+  await ensureLightMode(page)
   await page.getByRole("button", { name: /dark mode/i }).click()
-  await page.screenshot({ path: info.outputPath("tools-installed-dark.png"), fullPage: true, animations: "disabled" })
+  try {
+    await page.screenshot({ path: info.outputPath("tools-installed-dark.png"), fullPage: true, animations: "disabled" })
+  } finally {
+    await ensureLightMode(page)
+  }
   expect(runs).toBe(0)
 })
 

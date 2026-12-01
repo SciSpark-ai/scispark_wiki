@@ -20,9 +20,12 @@ test("deep review approval, server pipeline, History, editable report, exports a
   const root = process.env.SCISPARK_E2E_VAULT_PATH!
   if (!root.includes("scispark-e2e-")) throw new Error("Disposable vault required")
   const storage = new NodeFsVaultStorage(root)
+  const toolsBefore = await storage.read(".scispark/tools/state.json")
+  const themeBefore = (await (await request.get("/api/settings")).json()).ui.theme
   await page.setViewportSize({ width: 1440, height: 1000 })
   const errors: string[] = []
   page.on("pageerror", (e) => errors.push(e.message))
+  try {
   // Modular profiles start with core only. Explicitly add the native review
   // through the same authenticated management action as the Tools library.
   const fixtureSession = await (await request.get("/api/local-profiles/session")).json()
@@ -34,10 +37,14 @@ test("deep review approval, server pipeline, History, editable report, exports a
   expect(enabled.ok()).toBe(true)
   expect((await (await request.get("/api/tools?view=library")).json()).result.tools.find((tool: { ref: { skillId: string } }) => tool.ref.skillId === "deep-review").enabled).toBe(true)
   await page.goto("/chat?new=1")
+  await expect(page.locator("[data-chat-start]")).toBeVisible()
+  const chatOptions = page.locator('summary[aria-label="Chat options"]')
+  await chatOptions.click()
   await page.getByRole("button", { name: "Deep review", exact: true }).click()
-  await page.locator("summary").filter({ hasText: "Search scope" }).click()
+  await chatOptions.click()
   for (const label of ["arXiv", "Semantic Scholar", "PubMed"]) await page.getByRole("checkbox", { name: label, exact: true }).uncheck()
   await page.getByRole("checkbox", { name: "OpenAlex", exact: true }).check()
+  await page.keyboard.press("Escape")
   await page.getByLabel("Message Sparky").fill("Compare adult decoding methods")
   await page.getByLabel("Message Sparky").press("Enter")
   await expect(page.getByRole("heading", { name: "Your review brief" })).toBeVisible()
@@ -142,4 +149,9 @@ test("deep review approval, server pipeline, History, editable report, exports a
   await report.getByRole("button", { name: "Close report" }).click()
   await expect(page.getByLabel("Message Sparky")).toBeInViewport()
   expect(errors).toEqual([])
+  } finally {
+    if (toolsBefore === null) await storage.delete(".scispark/tools/state.json")
+    else await storage.write(".scispark/tools/state.json", toolsBefore)
+    await request.put("/api/settings", { data: { ui: { theme: themeBefore } } })
+  }
 })

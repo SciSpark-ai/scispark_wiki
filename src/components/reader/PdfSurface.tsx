@@ -572,7 +572,6 @@ export default function PdfSurface({
 
           const textLayerDiv = document.createElement("div");
           textLayerDiv.className = styles.textLayer;
-          textLayerDiv.dataset.pageIndex = String(pageIndex);
           pageEl.appendChild(textLayerDiv);
 
           container.appendChild(pageEl);

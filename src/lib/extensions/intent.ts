@@ -48,11 +48,14 @@ const AFFIRMATIVE_TOOL_ACTION_RE =
   /\b(?:(?:run|start|conduct|perform|launch|execute|invoke)\s+(?:(?:a|the|an|another|new)\s+)?(?:literature\s+review|deep\s+review|review|search|tool|spark|analysis)|(?:find|search\s+for|look\s+up)\s+(?:(?:more|new|newer|recent|other|additional|related)\s+)?(?:papers?|studies|articles|trials?|literature|work)|(?:run|start|conduct|perform)\s+a\b)/i
 
 const CLEAR_DISCUSSION_RE =
-  /^(?:please\s+|can you\s+|could you\s+)?(?:explain|summarize|describe|compare|contrast|analyze|analyse|evaluate|synthesize|synthesise|reconcile|what (?:does|is|are|do)|how (?:does|did|do)|why|do these|does this|are these|is this|based on|according to)\b|\b(?:compare|contrast|do these|does this|are these|agree(?:s|ment)?\s+with|conflict(?:s|ing)?\s+with|consistent\s+with|differ(?:s|ence)?\s+(?:from|between)|what do these|how do these|based on\b|according to\b|saved knowledge base|my knowledge base|my saved\s+(?:papers?|notes?|wiki|library)|newly found\s+(?:papers?|trials?|studies|results?))\b/i
+  /^(?:please\s+|can you\s+|could you\s+)?(?:explain|summarize|describe|what (?:does|is|are|do)|how (?:does|did|do)|why|do these|does this|are these|is this)\b|\b(?:do these|does this|are these|agree(?:s|ment)?\s+with|conflict(?:s|ing)?\s+with|consistent\s+with|differ(?:s|ence)?\s+(?:from|between)\s+(?:my|our|the\s+saved|these|those)|what do these|how do these|saved knowledge base|my knowledge base|my saved\s+(?:papers?|notes?|wiki|library)|newly found\s+(?:papers?|trials?|studies|results?))\b/i
+
+const PAPER_EXPLAIN_RE =
+  /(?:^|[:.\n]\s*)(?:please\s+|can you\s+|could you\s+)?(?:explain|summarize|describe)\b/i
 
 const HAS_RECENT_SEARCH_RESULTS_RE = /\bassistant:\s*Found\s+\d+\s+papers?\s+for\b/i
 const REFERENCES_PRIOR_RESULTS_RE =
-  /\b(?:these|those|the\s+(?:new|newly\s+found|retrieved|above|returned|found)\s+(?:papers?|trials?|studies|results?)|papers?\s+above|results?\s+above|saved\s+(?:kb|knowledge\s+base|wiki|notes?|papers?)|my\s+(?:kb|knowledge\s+base|wiki|notes?|library))\b/i
+  /\b(?:compare|contrast|evaluate|synthesize|synthesise|reconcile|based on|according to|these|those|the\s+(?:new|newly\s+found|retrieved|above|returned|found)\s+(?:papers?|trials?|studies|results?)|papers?\s+above|results?\s+above|saved\s+(?:kb|knowledge\s+base|wiki|notes?|papers?)|my\s+(?:kb|knowledge\s+base|wiki|notes?|library))\b/i
 
 async function resolve(ctx: WorkflowContext, input: ToolIntentInput): Promise<ToolIntentResolution> {
   if (input.existingRunId) {
@@ -79,6 +82,8 @@ async function resolve(ctx: WorkflowContext, input: ToolIntentInput): Promise<To
   if (named.length) return select(ctx, input, named)
   const affirmativeToolAction = AFFIRMATIVE_TOOL_ACTION_RE.test(input.question)
   if (CLEAR_DISCUSSION_RE.test(input.question) && !affirmativeToolAction) return { kind: "chat" }
+  const hasPaperContext = typeof input.paperContext === "string" && input.paperContext.trim().length > 0
+  if (hasPaperContext && !affirmativeToolAction && PAPER_EXPLAIN_RE.test(input.question)) return { kind: "chat" }
   const hasRecentSearch = typeof input.conversation === "string" && HAS_RECENT_SEARCH_RESULTS_RE.test(input.conversation)
   if (hasRecentSearch && !affirmativeToolAction && REFERENCES_PRIOR_RESULTS_RE.test(input.question)) return { kind: "chat" }
   if (!ready.length) {
@@ -88,7 +93,7 @@ async function resolve(ctx: WorkflowContext, input: ToolIntentInput): Promise<To
   const decision = await classifyToolIntent(ctx, input, ready)
   if (decision.kind === "chat") return { kind: "chat" }
   if (decision.kind === "clarify") {
-    if (hasRecentSearch && !affirmativeToolAction) return { kind: "chat" }
+    if ((hasRecentSearch || hasPaperContext) && !affirmativeToolAction) return { kind: "chat" }
     return { kind: "clarify", question: "Would you like to discuss this, find papers, or run a research tool?" }
   }
   if (new Set(decision.toolIds).size !== decision.toolIds.length || decision.toolIds.some(id => !ready[id])) throw new Error("Classifier selected an unavailable tool")

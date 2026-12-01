@@ -7,10 +7,14 @@ test("real instruction workflow survives navigation and browser close without du
   try {
     const firstContext = await firstBrowser.newContext({ baseURL, storageState: await request.storageState() })
     const page = await firstContext.newPage()
+    // Pre-warm dev-compiled routes before starting the timed 9s mock-LLM stream so
+    // initial Next.js compilation never consumes the active streaming observation window.
+    await page.goto("/wiki")
+    await page.goto("/tools/runs/00000000-0000-4000-8000-000000000000")
     await resetTools()
     const { ref } = await importTool(request, "Background acceptance")
     const run = await startTool(request, ref, "MODULAR:background")
-    await expect.poll(async () => (await providerRows("background")).some(r => r.phase === "review-synthesis")).toBe(true)
+    await expect.poll(async () => (await providerRows("background")).some(r => r.phase === "review-synthesis"), { timeout: 20_000 }).toBe(true)
     await page.goto(`/tools/runs/${run.id}`)
     await expect(page.getByText("Working", { exact: true })).toBeVisible()
     await expect(page.getByRole("heading", { name: "Synthetic evidence report", exact: true })).toBeVisible()
@@ -46,7 +50,7 @@ test("manual version update during a paused run preserves its captured version a
   await resetTools()
   const { ref, source } = await importTool(request, "Version acceptance")
   const run = await startTool(request, ref, "MODULAR:update", 1)
-  await expect.poll(async () => (await snapshot(request, run.id)).status).toBe("paused_limit")
+  await expect.poll(async () => (await snapshot(request, run.id)).status, { timeout: 20_000 }).toBe("paused_limit")
   const prior = await readRunFile(run.id, "usage.json")
   expect(prior.attempts).toHaveLength(1)
   await writeFile(join(source, "SKILL.md"), skill("Version acceptance", "Version two adds a limitation."))

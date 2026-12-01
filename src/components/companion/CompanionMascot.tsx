@@ -69,7 +69,8 @@ export function CompanionMascot() {
 
   useEffect(() => {
     if (!current?.expiresAt) return;
-    const delay = Math.max(0, Date.parse(current.expiresAt) - Date.now());
+    const rawDelay = Date.parse(current.expiresAt) - Date.now();
+    const delay = Number.isFinite(rawDelay) ? Math.max(0, Math.min(rawDelay, 60_000)) : 60_000;
     const timeout = window.setTimeout(dismiss, delay);
     return () => window.clearTimeout(timeout);
   }, [current?.expiresAt, dismiss]);

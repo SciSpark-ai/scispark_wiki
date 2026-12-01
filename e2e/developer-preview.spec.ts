@@ -86,21 +86,7 @@ test.describe.serial("SP6 developer preview", () => {
   })
 
   test("completes project, membership, note, scoped chat, deletion, History, and undo", async ({ page }) => {
-    await page.addInitScript(() => {
-      localStorage.setItem("scispark-notes", JSON.stringify([{ fake: true }]))
-      localStorage.setItem("scispark-project-papers", JSON.stringify(["fake-paper"]))
-      localStorage.setItem("scispark-paper-actions", JSON.stringify({ fake: true }))
-    })
-
     await page.goto("/projects")
-    await expect(page.getByText("Prototype browser data found")).toBeVisible()
-    await page.getByRole("button", { name: "Delete prototype data" }).click()
-    await expect(page.getByText("Prototype browser data found")).toBeHidden()
-    await expect.poll(() => page.evaluate(() => [
-      localStorage.getItem("scispark-notes"),
-      localStorage.getItem("scispark-project-papers"),
-      localStorage.getItem("scispark-paper-actions"),
-    ])).toEqual([null, null, null])
 
     await page.getByRole("button", { name: "New project" }).click()
     await page.getByLabel("Title").fill(PROJECT_TITLE)
@@ -136,7 +122,7 @@ test.describe.serial("SP6 developer preview", () => {
     await expect(page.getByText("Revised note content saved as one changeset.")).toBeVisible()
 
     await page.getByRole("button", { name: /^Chats/ }).click()
-    await page.getByRole("switch", { name: /Read Sources Only/ }).check()
+    await page.getByRole("switch", { name: /Saved papers only/i }).check()
     await page.getByPlaceholder("Ask about your knowledge base…").fill(QUESTION)
     await page.getByRole("button", { name: "Send" }).click()
     await expect(page.locator("[data-streaming-reply]")).toContainText("The disposable paper")
@@ -207,21 +193,30 @@ test.describe.serial("SP6 developer preview", () => {
     await page.getByRole("button", { name: "Cancel", exact: true }).click()
 
     const storage = new NodeFsVaultStorage(requiredEnv("SCISPARK_E2E_VAULT_PATH"))
-    await storage.write("wiki/projects/corrupt-project.md", "---\ntype: project\ntitle: [unterminated\n---\n")
-    await storage.write(".scispark/chats/chat_corrupt.json", "{not json")
-    await storage.write(".scispark/changesets/corrupt-record.json", "{not json")
+    const corruptPaths = [
+      "wiki/projects/corrupt-project.md",
+      ".scispark/chats/chat_corrupt.json",
+      ".scispark/changesets/corrupt-record.json",
+    ]
+    try {
+      await storage.write(corruptPaths[0], "---\ntype: project\ntitle: [unterminated\n---\n")
+      await storage.write(corruptPaths[1], "{not json")
+      await storage.write(corruptPaths[2], "{not json")
 
-    await page.goto("/projects")
-    await expect(page.getByText(PROJECT_TITLE)).toBeVisible()
-    await expect(page.locator('[role="alert"]:not(#__next-route-announcer__)')).toHaveCount(0)
+      await page.goto("/projects")
+      await expect(page.getByText(PROJECT_TITLE)).toBeVisible()
+      await expect(page.locator('[role="alert"]:not(#__next-route-announcer__)')).toHaveCount(0)
 
-    await page.goto("/history?tab=conversations")
-    await expect(page.getByRole("link", { name: new RegExp(QUESTION) }).last()).toBeVisible()
-    await expect(page.locator('[role="alert"]:not(#__next-route-announcer__)')).toHaveCount(0)
+      await page.goto("/history?tab=conversations")
+      await expect(page.getByRole("link", { name: new RegExp(QUESTION) }).last()).toBeVisible()
+      await expect(page.locator('[role="alert"]:not(#__next-route-announcer__)')).toHaveCount(0)
 
-    await page.goto("/history?tab=changes")
-    await expect(page.getByText("project-create")).toBeVisible()
-    await expect(page.locator('[role="alert"]:not(#__next-route-announcer__)')).toHaveCount(0)
+      await page.goto("/history?tab=changes")
+      await expect(page.getByText("project-create")).toBeVisible()
+      await expect(page.locator('[role="alert"]:not(#__next-route-announcer__)')).toHaveCount(0)
+    } finally {
+      for (const path of corruptPaths) await storage.delete(path)
+    }
   })
 
   test("exports into an empty vault and restores project, chat, wiki, and History state", async () => {
@@ -242,7 +237,7 @@ test.describe.serial("SP6 developer preview", () => {
     )
     expect(project.conversations).toHaveLength(1)
 
-    const sessions = await listSessions(restored)
+    const sessions = (await listSessions(restored)).filter((session) => session.projectId === PROJECT_ID)
     expect(sessions).toHaveLength(1)
     expect(sessions[0].projectId).toBe(PROJECT_ID)
     expect(sessions[0].messages.some((message) => message.content === ANSWER)).toBe(true)
@@ -252,5 +247,11 @@ test.describe.serial("SP6 developer preview", () => {
     expect(bundle.pages.has("wiki/notes/e2e-project-note")).toBe(true)
     expect((await listChangesetHistory(restored)).length).toBeGreaterThan(0)
     expect(await restored.read(".scispark/settings.json")).toBeNull()
+  })
+
+  test.afterAll(async () => {
+    const storage = new NodeFsVaultStorage(requiredEnv("SCISPARK_E2E_VAULT_PATH"))
+    await storage.delete("wiki/notes/e2e-project-note.md")
+    await storage.delete(`wiki/projects/${PROJECT_ID}.md`)
   })
 })

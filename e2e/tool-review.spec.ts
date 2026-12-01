@@ -5,10 +5,12 @@ import { NodeFsVaultStorage } from "../src/lib/vault/node-fs-storage"
 
 test("executed source-linked review has cumulative usage and explicit reversible wiki save", async ({ page, request }, info) => {
   await resetTools()
+  const storage = new NodeFsVaultStorage(vaultDir())
+  const beforeNotes = new Set(await storage.list("wiki/notes/"))
   const { ref } = await importTool(request, "Review acceptance")
   const run = await startTool(request, ref, "MODULAR:review")
   await expect.poll(async () => (await snapshot(request, run.id)).status, { timeout: 25000 }).toBe("completed")
-  const storage = new NodeFsVaultStorage(vaultDir()), paths = await storage.list("wiki/notes/")
+  const paths = (await storage.list("wiki/notes/")).filter(path => !beforeNotes.has(path))
   expect(paths).toEqual([])
   await page.goto(`/tools/runs/${run.id}`)
   await expect(page.getByText("Completed", { exact: true })).toBeVisible()
@@ -18,7 +20,7 @@ test("executed source-linked review has cumulative usage and explicit reversible
   await page.screenshot({ path: info.outputPath("completed-source-linked-results.png"), fullPage: true })
   await page.getByRole("button", { name: "Add to wiki", exact: true }).click()
   await expect(page.getByRole("link", { name: "Review or undo in History" })).toBeVisible()
-  const savedPaths = (await storage.list("wiki/notes/")).filter(path => path.endsWith(".md"))
+  const savedPaths = (await storage.list("wiki/notes/")).filter(path => path.endsWith(".md") && !beforeNotes.has(path))
   expect(savedPaths).toHaveLength(1)
   expect(await storage.read(savedPaths[0])).toContain("10.1000/modular-fixture")
   await page.getByRole("link", { name: "Review or undo in History" }).click()

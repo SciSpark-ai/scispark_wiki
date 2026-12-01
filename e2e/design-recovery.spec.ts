@@ -22,7 +22,8 @@ test("reviewed design fixes preserve navigation, modal focus and readable resear
   try {
     await page.setViewportSize({ width: 1280, height: 900 })
     await storage.write(FEED_CACHE_PATH, JSON.stringify(feed))
-    for (const [index, createdAt] of ["2026-10-04T08:49:00Z", "2026-10-04T08:50:00Z"].entries()) {
+    const baseMs = Date.now()
+    for (const [index, createdAt] of [new Date(baseMs - 2000).toISOString(), new Date(baseMs).toISOString()].entries()) {
       await saveSession(storage, { id: `chat_design_${index}`, title, createdAt, updatedAt: createdAt,
         messages: [{ role: "user", content: `${title} ${index ? "encoding" : "decoding"}` }, { role: "assistant", content: "Saved synthetic response." }] })
     }
@@ -33,8 +34,9 @@ test("reviewed design fixes preserve navigation, modal focus and readable resear
     await page.getByText("Why this paper?", { exact: true }).click()
     await expect(page.getByText(/Selected for your interest in attention switching\) — very strong/)).toBeVisible()
     const chats = page.getByRole("list", { name: "Recent chats" })
-    await expect(chats.locator("time")).toHaveCount(2)
-    expect(new Set(await chats.locator("time").allTextContents()).size).toBe(2)
+    const designChats = chats.getByRole("link").filter({ hasText: title })
+    await expect(designChats.locator("time")).toHaveCount(2)
+    expect(new Set(await designChats.locator("time").allTextContents()).size).toBe(2)
     await page.screenshot({ path: info.outputPath("feed-topics-and-history-desktop.png") })
 
     await page.getByRole("button", { name: "Profile menu", exact: true }).click()

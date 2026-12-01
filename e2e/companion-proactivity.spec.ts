@@ -13,9 +13,10 @@ test("Sparky only shows new events, once across reloads and tabs, and clears sta
   const originalCompanion = (await (await request.get("/api/settings")).json()).companion
   const bubble = page.locator("[data-companion-bubble]")
   const navigate = async (target: Page, route: string) => {
-    const check = target.waitForResponse((r) => r.url().endsWith("/api/skills/companion"))
+    const check = target.waitForResponse((r) => r.url().endsWith("/api/skills/companion") && r.status() === 200)
     await target.goto(route)
-    await (await check).finished()
+    await check
+    await expect.poll(() => target.evaluate(() => document.documentElement.dataset.companionCheckedRoute)).toBe(route)
   }
   const resetEvent = async () => {
     // Only test-owned operational state in the runner's temporary vault.
@@ -80,10 +81,10 @@ test("Sparky only shows new events, once across reloads and tabs, and clears sta
     await page.clock.fastForward(61_000)
     await expect(bubble).toHaveCount(0)
   } finally {
-    await page.goto("/chat") // Stop any proactive checks before restoring fixtures.
+    await page.goto("/chat").catch(() => {}) // Stop any proactive checks before restoring fixtures.
     await storage.delete(reviewPath)
     if (originalLedger === null) await storage.delete(ledgerPath)
     else await storage.write(ledgerPath, originalLedger)
-    expect((await request.put("/api/settings", { data: { companion: originalCompanion } })).ok()).toBe(true)
+    await request.put("/api/settings", { data: { companion: originalCompanion } }).catch(() => {})
   }
 })

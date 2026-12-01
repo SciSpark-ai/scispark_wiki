@@ -607,4 +607,56 @@ describe("TrendingPage — auto-selected badge & live settings updates", () => {
     expect(container.textContent).toContain("Sparse Attention")
     cleanup()
   })
+
+  it("still displays a cached Trending board with a quiet Enable Trending banner when Trending is disabled", async () => {
+    listToolsRemoteMock.mockResolvedValue({
+      tools: [
+        {
+          ref: { packageId: "scispark.builtin", skillId: "trending", version: "1", digest: "a".repeat(64) },
+          name: "Trending",
+          enabled: false,
+          readiness: { status: "ready", reasons: [] },
+        },
+      ],
+    })
+    loadBoardMock.mockResolvedValue(board())
+    isStaleMock.mockReturnValue(true) // even stale cache must not fire background 409 refresh while disabled
+
+    const { container, cleanup } = await renderPage()
+
+    expect(container.textContent).toContain("Sparse Attention")
+    expect(container.textContent).toContain("Showing your saved Trending board")
+    expect(container.textContent).not.toContain("Trending is currently off for this profile")
+    expect(refreshTrendingDashboardMock).not.toHaveBeenCalled()
+
+    await act(async () => {
+      clickByText(container, "Enable Trending")
+      await new Promise((r) => setTimeout(r, 0))
+    })
+
+    expect(updateToolVersionRemoteMock).toHaveBeenCalledWith(
+      JSON.stringify(["scispark.builtin", "trending"]),
+      expect.objectContaining({ action: "enable", enabled: true }),
+    )
+    expect(refreshTrendingDashboardMock).toHaveBeenCalledTimes(1)
+    expect(container.textContent).not.toContain("Showing your saved Trending board")
+    cleanup()
+  })
+
+  it("keeps a visible cached board intact when manual Refresh returns a disabled-tool error", async () => {
+    loadBoardMock.mockResolvedValue(board())
+    refreshTrendingDashboardMock.mockRejectedValueOnce(new Error("This tool is not enabled. Add it from Tools to continue."))
+
+    const { container, cleanup } = await renderPage()
+    expect(container.textContent).toContain("Sparse Attention")
+
+    await act(async () => {
+      clickByText(container, "Refresh")
+      await new Promise((r) => setTimeout(r, 0))
+    })
+
+    expect(container.textContent).toContain("Sparse Attention")
+    expect(container.textContent).toContain("Enable Trending")
+    cleanup()
+  })
 })

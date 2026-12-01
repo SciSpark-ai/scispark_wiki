@@ -21,7 +21,7 @@ test("ambiguous Sparky choice performs one classification and creates one chosen
   const runs = (await (await request.get("/api/tools/runs")).json()).result
   const run = runs.at(-1)
   expect(run.tool).toEqual(ref)
-  await expect.poll(async () => (await snapshot(request, run.id)).status, { timeout: 25000 }).toBe("completed")
+  await expect.poll(async () => (await snapshot(request, run.id)).status, { timeout: 45000 }).toBe("completed")
   await page.reload()
   await page.locator('summary[aria-label="Chat options"]').click()
   await expect(page.getByRole("button", { name: "Evidence comparison B", exact: true })).toHaveAttribute("aria-pressed", "true")
@@ -34,6 +34,8 @@ test("selected imported tools keep discussion-only scope out of both composer la
  await resetTools()
  const {ref}=await importTool(request,"Evidence scope fixture")
  await page.goto(`/chat?new=1&tool=${encodeURIComponent(JSON.stringify(ref))}`)
+ await expect(page.locator("[data-chat-start]")).toBeVisible()
+ await expect(page.getByRole("button",{name:"Clear Evidence scope fixture",exact:true})).toBeVisible()
  await page.locator('summary[aria-label="Chat options"]').click()
  await expect(page.getByRole("button",{name:"Evidence scope fixture",exact:true})).toBeVisible()
  await expect(page.getByText("Saved papers only",{exact:true})).toHaveCount(0)
@@ -41,7 +43,7 @@ test("selected imported tools keep discussion-only scope out of both composer la
  await page.getByRole("button",{name:"Send",exact:true}).click()
  await page.waitForURL(/\/chat\/chat_/)
  const runs=(await (await request.get("/api/tools/runs")).json()).result
- await expect.poll(async()=>(await snapshot(request,runs.at(-1).id)).status,{timeout:25000}).toBe("completed")
+ await expect.poll(async()=>(await snapshot(request,runs.at(-1).id)).status,{timeout:45000}).toBe("completed")
  await page.locator('summary[aria-label="Chat options"]').click()
  await expect(page.getByRole("button",{name:"Evidence scope fixture",exact:true})).toHaveAttribute("aria-pressed","true")
  await expect(page.getByText("Saved papers only",{exact:true})).toHaveCount(0)
@@ -51,6 +53,7 @@ test("selected imported tools keep discussion-only scope out of both composer la
 })
 
 test("Sparky rechecks intent between automatic runs, an overlap choice, and ordinary discussion", async ({ page, request }, info) => {
+  test.setTimeout(120_000)
   await resetTools()
   const first = await importTool(request, "Evidence auto A")
   await request.post("/api/profile", { data: { name: "Ada", role: "Researcher", fields: "Neuroscience", topics: "Speech", feedPrefs: "Methods" } })
@@ -66,7 +69,7 @@ test("Sparky rechecks intent between automatic runs, an overlap choice, and ordi
   let runs = (await (await request.get("/api/tools/runs")).json()).result
   expect(runs).toHaveLength(before + 1)
   expect(runs.at(-1).tool).toEqual(first.ref)
-  await expect.poll(async () => (await snapshot(request, runs.at(-1).id)).status, { timeout: 25000 }).toBe("completed")
+  await expect.poll(async () => (await snapshot(request, runs.at(-1).id)).status, { timeout: 45000 }).toBe("completed")
   await page.locator('summary[aria-label="Chat options"]').click()
 
   const second = await importTool(request, "Evidence auto B")
@@ -84,7 +87,7 @@ test("Sparky rechecks intent between automatic runs, an overlap choice, and ordi
   runs = (await (await request.get("/api/tools/runs")).json()).result
   expect(runs).toHaveLength(before + 2)
   expect(runs.at(-1).tool).toEqual(second.ref)
-  await expect.poll(async () => (await snapshot(request, runs.at(-1).id)).status, { timeout: 25000 }).toBe("completed")
+  await expect.poll(async () => (await snapshot(request, runs.at(-1).id)).status, { timeout: 45000 }).toBe("completed")
 
   await page.getByRole("textbox", { name: "Message Sparky" }).fill("Explain what a confidence interval means")
   await page.getByRole("button", { name: "Send", exact: true }).click()

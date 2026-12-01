@@ -16,7 +16,7 @@ export function ChatOptionsMenu({ children, placement = "up" }: ChatOptionsMenuP
     function handleOutside(event: MouseEvent) {
       const details = detailsRef.current
       if (!details?.open) return
-      if (event.target instanceof Node && details.contains(event.target)) return
+      if (event.target instanceof Node && (!event.target.isConnected || details.contains(event.target))) return
       details.open = false
     }
 

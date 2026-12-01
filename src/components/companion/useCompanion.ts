@@ -20,6 +20,7 @@ export function useCompanion(): () => void {
   const clear = useCallback(() => {
     activeRequest.current?.abort()
     activeRequest.current = null
+    if (typeof document !== "undefined") delete document.documentElement.dataset.companionCheckedRoute
     useCompanionStore.getState().dismiss()
   }, [])
   // The server gates new events before spending. Stream IDs also invalidate
@@ -40,6 +41,9 @@ export function useCompanion(): () => void {
         }, controller.signal)
 
         useCompanionStore.getState().finishStream(streamId, document.hidden ? null : utterance)
+        if (!controller.signal.aborted && typeof document !== "undefined") {
+          document.documentElement.dataset.companionCheckedRoute = pathname ?? "/"
+        }
       } catch {
         useCompanionStore.getState().finishStream(streamId, null)
         // Fire-and-forget: a companion failure must never break the host page.
