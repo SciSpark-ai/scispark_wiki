@@ -9,8 +9,6 @@
     "start": "next start --hostname 127.0.0.1",
     "preview": "next start --hostname 127.0.0.1",
     "e2e": "node scripts/run-playwright.mjs",
-    "sandbox:up": "node scripts/sandbox/up.mjs",
-    "sandbox:uat": "node scripts/sandbox/run-live-uat.mjs",
     "lint": "eslint",
     "test": "vitest run",
     "test:watch": "vitest"
