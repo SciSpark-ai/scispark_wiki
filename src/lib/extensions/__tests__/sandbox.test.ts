@@ -47,7 +47,7 @@ import { randomUUID } from "node:crypto"
 import { EventEmitter } from "node:events"
 import { fork } from "node:child_process"
 import { mkdtemp, mkdir, realpath, readFile, rm, writeFile } from "node:fs/promises"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
 import { afterEach, vi } from "vitest"
 import { createCommandContext, probeSandbox, runIsolatedCommand, withSetupCommandAccounting } from "../sandbox"
@@ -76,7 +76,8 @@ async function fixtureContext() {
   const preview = await inspectPackage(ctx, await acquirePackage(ctx, { kind: "local-folder", path: source }))
   const reviewed = await reviewImport(ctx, preview.id, preview.tools.map(t => t.proposal))
   const [ref] = await commitImport(ctx, reviewed.id, [reviewed.tools[0].manifest.ref])
-  const input = { kind: "setup" as const, id: scope.id, packageDigest: ref.digest, executablePaths: { echo: "/bin/echo" }, runtimeReadRoots: ["/bin", "/usr/bin"] }
+  const echoPath = await realpath("/bin/echo")
+  const input = { kind: "setup" as const, id: scope.id, packageDigest: ref.digest, executablePaths: { echo: echoPath }, runtimeReadRoots: [...new Set(["/bin", "/usr/bin", dirname(echoPath)])] }
   return { ctx, input }
 }
 describe("host-created scopes and fail-closed dispatch", () => {
@@ -111,6 +112,9 @@ describe("host-created scopes and fail-closed dispatch", () => {
     // @ts-expect-error Deliberately malformed host scope must also fail runtime validation.
     await expect(createCommandContext(ctx,{ ...input, resourceIds: ["paper"] })).rejects.toThrow()
     await expect(createCommandContext(ctx,{ ...input, runtimeReadRoots: ["/"] })).rejects.toThrow("Overbroad")
+    const otherRoot = join(ctx.runtimeRoot, "..", "other-runtime")
+    await mkdir(otherRoot)
+    await expect(createCommandContext(ctx,{ ...input, runtimeReadRoots: [otherRoot] })).rejects.toThrow("Executable outside trusted runtime roots")
   })
   it("rechecks immutable package bytes before granting read access", async () => {
     const { ctx, input } = await fixtureContext()

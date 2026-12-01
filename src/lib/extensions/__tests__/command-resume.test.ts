@@ -2,7 +2,7 @@
 // Simulated supported readiness and bounded worker output: NOT OS acceptance.
 import {afterEach,expect,it,vi} from "vitest"
 import {mkdtemp,mkdir,writeFile,rm,realpath,readFile} from "node:fs/promises"
-import {join} from "node:path"
+import {dirname,join} from "node:path"
 import {tmpdir} from "node:os"
 import {randomUUID} from "node:crypto"
 import {NodeFsVaultStorage} from "../../vault/node-fs-storage"
@@ -26,7 +26,8 @@ async function fixture(){
  const preview=await inspectPackage(ctx,await acquirePackage(ctx,{kind:"local-folder",path:source})),reviewed=await reviewImport(ctx,preview.id,preview.tools.map(t=>t.proposal))
  const [ref]=await commitImport(ctx,reviewed.id,[reviewed.tools[0].manifest.ref]);run.tool=ref;run.allowance.commandCalls=1;run.usage.commandCalls=1;run.usage.modelCalls=2;run.usage.activeSeconds=4
  await writeRun(ctx,run)
- const command=await createCommandContext(ctx,{kind:"run",id:run.id,packageDigest:ref.digest,executablePaths:{echo:"/bin/echo"},runtimeReadRoots:["/bin","/usr/bin"]})
+ const echoPath=await realpath("/bin/echo")
+ const command=await createCommandContext(ctx,{kind:"run",id:run.id,packageDigest:ref.digest,executablePaths:{echo:echoPath},runtimeReadRoots:[...new Set(["/bin","/usr/bin",dirname(echoPath)])]})
  return {ctx,run,command}
 }
 it("continues a pre-dispatch allowance pause once, preserving cumulative counters",async()=>{

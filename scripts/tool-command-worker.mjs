@@ -1,7 +1,7 @@
 /** One trusted supervisor per invocation. Never reuse SandboxManager's singleton
  * across commands/profiles. Only the parent IPC pipe controls this worker. */
 import { spawn } from 'node:child_process'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, realpath, rm } from 'node:fs/promises'
 import dns from 'node:dns'
 import { syncBuiltinESMExports } from 'node:module'
 
@@ -71,7 +71,27 @@ process.on('message', async message => {
     process.env.TMPDIR = runtimeTemp
     const runtime = await import('@anthropic-ai/sandbox-runtime')
     manager = runtime.SandboxManager
-    const policy = runtime.SandboxRuntimeConfigSchema.parse(request.policy)
+    let policy = runtime.SandboxRuntimeConfigSchema.parse(request.policy)
+    if (process.platform === 'linux' && policy.network?.allowAllUnixSockets !== true) {
+      // denyRead: ['/'] mounts tmpfs over top-level host dirs (e.g. /home),
+      // hiding the pinned runtime's own statically linked apply-seccomp helper
+      // before bwrap's inner shell executes it. Carve out only that single
+      // read-only binary so seccomp filtering runs under default-deny reads.
+      const { getApplySeccompBinaryPathAsync } = await import('@anthropic-ai/sandbox-runtime/dist/sandbox/generate-seccomp-filter.js')
+      const seccompPath = await getApplySeccompBinaryPathAsync()
+      if (seccompPath) {
+        const applyPath = await realpath(seccompPath)
+        const allowRead = policy.filesystem.allowRead ?? []
+        policy = runtime.SandboxRuntimeConfigSchema.parse({
+          ...policy,
+          seccomp: { ...policy.seccomp, applyPath },
+          filesystem: {
+            ...policy.filesystem,
+            allowRead: allowRead.includes(applyPath) ? allowRead : [...allowRead, applyPath],
+          },
+        })
+      }
+    }
     await manager.initialize(policy, undefined, false)
     if (done || termination !== 'exited' || !process.connected) return void finish()
     const wrapped = await manager.wrapWithSandboxArgv(request.command, '/bin/sh', undefined, undefined, request.cwd, { commandId: request.id })
