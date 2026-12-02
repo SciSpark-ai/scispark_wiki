@@ -142,6 +142,7 @@ export function ConnectAiCard({
   const [fastModel, setFastModel] = useState("")
   const [strongModel, setStrongModel] = useState("")
   const [baseUrl, setBaseUrl] = useState("")
+  const [savedOpenAiBaseUrl, setSavedOpenAiBaseUrl] = useState("")
   const [apiKey, setApiKey] = useState("")
   const [showKey, setShowKey] = useState(false)
   const [keySaved, setKeySaved] = useState(false)
@@ -166,11 +167,21 @@ export function ConnectAiCard({
         setFastModel(s.tierModels.fast.model)
         setStrongModel(s.tierModels.strong.model)
         setBaseUrl(provider === "openai" ? savedBaseUrl : s.baseUrls?.openrouter ?? "")
+        setSavedOpenAiBaseUrl(savedBaseUrl.trim())
         setKeySaved(!!s.keys[provider]?.present)
         setSavedProviders(Object.fromEntries(Object.entries(s.keys).map(([id, value]) => [id, !!value?.present])))
       } catch {
         // Fall back to the first preset's defaults if settings can't be read.
-        applyPreset(PRESETS[0])
+        const fallback = PRESETS[0]
+        setPresetId(fallback.id)
+        setFastModel(fallback.fastModel)
+        setStrongModel(fallback.strongModel)
+        setBaseUrl(fallback.baseUrl)
+        setSavedOpenAiBaseUrl("")
+        setAdvancedOpen(false)
+        setTest({ status: "idle" })
+        setKeySaved(false)
+        setApiKey("")
       } finally {
         setLoaded(true)
       }
@@ -197,23 +208,30 @@ export function ConnectAiCard({
   async function handleSaveAndTest() {
     setSaving(true)
     setTest({ status: "idle" })
+    const trimmedStrong = strongModel.trim()
+    const trimmedFast = fastModel.trim()
+    const resolvedFast = isCustom ? trimmedFast || trimmedStrong : trimmedFast
+    const trimmedBaseUrl = baseUrl.trim()
+    const baseUrlsPatch: Partial<Record<"openai" | "openrouter", string>> | undefined =
+      preset.provider === "openai"
+        ? { openai: isCustom ? trimmedBaseUrl : "" }
+        : preset.provider === "openrouter"
+          ? { openrouter: "" }
+          : undefined
     try {
       await patchSettings({
         ...(engines.kind !== "api" ? { engines: { ...engines, kind: "api" } } : {}),
         tierModels: {
-          fast: { provider: preset.provider, model: fastModel.trim() },
-          strong: { provider: preset.provider, model: strongModel.trim() },
+          fast: { provider: preset.provider, model: resolvedFast },
+          strong: { provider: preset.provider, model: trimmedStrong },
         },
-        baseUrls: {
-          // Only a custom "Other" endpoint carries a base-URL override; named
-          // providers always use their default endpoint (sent as "" to clear
-          // any prior override).
-          openai: preset.provider === "openai" && isCustom ? baseUrl.trim() : "",
-          openrouter: "",
-        },
+        ...(baseUrlsPatch ? { baseUrls: baseUrlsPatch } : {}),
         ...(apiKey.trim() ? { keys: { [preset.provider]: apiKey.trim() } } : {}),
       })
       setEngines({ ...engines, kind: "api" })
+      if (preset.provider === "openai") {
+        setSavedOpenAiBaseUrl(isCustom ? trimmedBaseUrl : "")
+      }
       if (apiKey.trim()) {
         setKeySaved(true)
         setSavedProviders((previous) => ({ ...previous, [preset.provider]: true }))
@@ -257,8 +275,14 @@ export function ConnectAiCard({
   }
 
   const connected = test.status === "ok"
-  const missingCustomFields = isCustom && (!baseUrl.trim() || !strongModel.trim())
-  const saveDisabled = saving || (!apiKey.trim() && !keySaved) || missingCustomFields
+  const missingModels = isCustom ? !strongModel.trim() : !strongModel.trim() || !fastModel.trim()
+  const missingCustomUrl = isCustom && !baseUrl.trim()
+  const reusesOpenAiKeyForOther =
+    isCustom &&
+    keySaved &&
+    !apiKey.trim() &&
+    (!savedOpenAiBaseUrl || (Boolean(baseUrl.trim()) && baseUrl.trim() !== savedOpenAiBaseUrl))
+  const saveDisabled = saving || (!apiKey.trim() && !keySaved) || missingCustomUrl || missingModels
 
   return (
     <div className="bg-light-surface rounded-[14px] border border-border-warm/30 p-6">
@@ -352,7 +376,13 @@ export function ConnectAiCard({
               type={showKey ? "text" : "password"}
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}
-              placeholder={keySaved ? "•••• saved — paste a new key to replace" : "Paste your API key"}
+              placeholder={
+                reusesOpenAiKeyForOther
+                  ? "Paste this server’s API key (leaving blank reuses saved OpenAI key)"
+                  : keySaved
+                    ? "•••• saved — paste a new key to replace"
+                    : "Paste your API key"
+              }
               autoComplete="off"
               spellCheck={false}
               className={`${inputClass} pr-11 font-mono`}
@@ -366,6 +396,13 @@ export function ConnectAiCard({
               {showKey ? <EyeOff size={16} strokeWidth={1.8} /> : <Eye size={16} strokeWidth={1.8} />}
             </button>
           </div>
+          {reusesOpenAiKeyForOther && (
+            <p role="note" className="mt-1.5 text-[12px] leading-relaxed text-accent-ink">
+              {savedOpenAiBaseUrl
+                ? "Changing the Server URL will reuse the key currently saved in the OpenAI slot unless you paste a new key above."
+                : "Custom endpoints share the OpenAI API key slot. Paste this service’s API key above so your saved OpenAI key is not sent to another server."}
+            </p>
+          )}
 
           {isCustom ? (
             /* Custom endpoint: Model is a primary field (drives both tiers);
@@ -423,6 +460,11 @@ export function ConnectAiCard({
                     <label className="block text-[12px] text-muted-text mb-1">Fast model (quick steps)</label>
                     <input value={fastModel} onChange={(e) => setFastModel(e.target.value)} className={`${inputClass} font-mono`} />
                   </div>
+                  {missingModels && (
+                    <p role="alert" className="text-[12px] text-accent-ink">
+                      Enter both a strong model and a fast model before saving.
+                    </p>
+                  )}
                 </div>
               )}
             </>

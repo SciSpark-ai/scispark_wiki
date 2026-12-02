@@ -1,11 +1,13 @@
 "use client"
 
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react"
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useRouter } from "next/navigation"
 import { FileText, FolderOpen, MessageSquare, Plus, Search, X } from "lucide-react"
 import { createProjectRemote, listProjectsRemote } from "@/lib/projects/client"
 import type { MutationWarning } from "@/lib/vault/mutations"
 import type { ProjectSummary } from "@/lib/projects/types"
+import { StickyPageTop } from "@/components/ui/StickyPageTop"
+import { useModalFocus } from "@/components/ui/useModalFocus"
 
 type LoadState =
   | { status: "loading" }
@@ -23,6 +25,10 @@ export default function ProjectsPage() {
   const [form, setForm] = useState(EMPTY_FORM)
   const [formError, setFormError] = useState<string | null>(null)
   const [warnings, setWarnings] = useState<MutationWarning[]>([])
+  const createModalRef = useRef<HTMLFormElement>(null)
+  const closeCreateModal = useCallback(() => setCreating(false), [])
+
+  useModalFocus(createModalRef, creating, closeCreateModal)
 
   const reload = useCallback(async () => {
     setLoad({ status: "loading" })
@@ -67,7 +73,7 @@ export default function ProjectsPage() {
 
   return (
     <div className="p-7">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <StickyPageTop className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="font-heading text-[28px] tracking-heading text-espresso">Projects</h1>
           <p className="mt-1 text-[14px] tracking-body text-muted-text">
@@ -85,7 +91,7 @@ export default function ProjectsPage() {
           <Plus size={16} />
           New project
         </button>
-      </div>
+      </StickyPageTop>
 
       {warnings.length > 0 && (
         <div className="mt-4 rounded-card border border-border-warm bg-card-surface p-3 text-[13px] text-espresso">
@@ -161,11 +167,24 @@ export default function ProjectsPage() {
       )}
 
       {creating && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-espresso/30 p-4 backdrop-blur-sm">
-          <form onSubmit={submit} className="w-full max-w-2xl rounded-[18px] border border-border-warm bg-page-bg shadow-xl">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-espresso/30 p-4 backdrop-blur-sm"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) closeCreateModal()
+          }}
+        >
+          <form
+            ref={createModalRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Create project"
+            tabIndex={-1}
+            onSubmit={submit}
+            className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-[18px] border border-border-warm bg-page-bg shadow-xl"
+          >
             <div className="flex items-center justify-between border-b border-border-warm/30 px-6 py-4">
               <h2 className="font-heading text-[20px] text-espresso">Create project</h2>
-              <button type="button" aria-label="Cancel project creation" onClick={() => setCreating(false)} className="rounded-[6px] p-1.5 text-muted-text hover:bg-page-warm hover:text-espresso">
+              <button type="button" aria-label="Cancel project creation" onClick={closeCreateModal} className="rounded-[6px] p-1.5 text-muted-text hover:bg-page-warm hover:text-espresso">
                 <X size={17} />
               </button>
             </div>
@@ -186,10 +205,10 @@ export default function ProjectsPage() {
                 Overview
                 <textarea value={form.overview} onChange={(event) => setForm((current) => ({ ...current, overview: event.target.value }))} rows={5} className="mt-1.5 w-full resize-y rounded-[9px] border border-border-warm bg-light-surface px-3 py-2.5 text-[14px] font-normal focus:outline-none focus:ring-2 focus:ring-orange/20" />
               </label>
-              {formError && <p className="text-[13px] text-red-700">{formError}</p>}
+              {formError && <p role="alert" className="text-[13px] text-accent-ink">{formError}</p>}
             </div>
             <div className="flex justify-end gap-2 border-t border-border-warm/30 px-6 py-4">
-              <button type="button" onClick={() => setCreating(false)} className="rounded-pill border border-border-warm px-4 py-2 text-[13px] text-espresso hover:bg-page-warm">Cancel</button>
+              <button type="button" onClick={closeCreateModal} className="rounded-pill border border-border-warm px-4 py-2 text-[13px] text-espresso hover:bg-page-warm">Cancel</button>
               <button type="submit" disabled={submitting} className="rounded-pill bg-orange px-4 py-2 text-[13px] font-medium text-on-accent hover:bg-orange/90 disabled:opacity-50">
                 {submitting ? "Creating…" : "Create project"}
               </button>

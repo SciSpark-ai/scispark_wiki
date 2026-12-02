@@ -297,4 +297,82 @@ describe("HighlightLayer", () => {
     expect(paintedSpans(host).length).toBe(0)
     expect(host.textContent).toContain("1 highlight no longer match")
   })
+
+  it("adds an accessible aria-label and prevents default page scroll on Space keydown", () => {
+    const surface = buildSurface()
+    const surfaceText = surface.textContent ?? ""
+    const h = highlightFor(surfaceText)
+    const clicked: Array<{ id: string; anchor?: { left: number; top: number; bottom: number } }> = []
+
+    const { host } = mount(
+      <HighlightLayer
+        surfaceRoot={surface}
+        surfaceText={surfaceText}
+        highlights={[h]}
+        onClickHighlight={(id, anchor) => clicked.push({ id, anchor })}
+      />,
+    )
+
+    const span = paintedSpans(host)[0]
+    expect(span.getAttribute("aria-label")).toContain("Highlight:")
+    expect(span.getAttribute("aria-label")).toContain("In a cocktail party scenario")
+
+    const spaceEvent = new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true })
+    act(() => {
+      span.dispatchEvent(spaceEvent)
+    })
+    expect(spaceEvent.defaultPrevented).toBe(true)
+    expect(clicked).toHaveLength(1)
+    expect(clicked[0].id).toBe(h.id)
+    expect(clicked[0].anchor).toBeDefined()
+  })
+
+  it("batches scroll-triggered rect recomputation via requestAnimationFrame", () => {
+    const surface = buildSurface()
+    const surfaceText = surface.textContent ?? ""
+    const h = highlightFor(surfaceText)
+
+    const rafCallbacks: FrameRequestCallback[] = []
+    let nextRafId = 1
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCallbacks.push(cb)
+      return nextRafId++
+    })
+    const cancelSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {})
+
+    try {
+      layoutReady = false
+      const { host, root } = mount(
+        <HighlightLayer surfaceRoot={surface} surfaceText={surfaceText} highlights={[h]} onClickHighlight={() => {}} />,
+      )
+      expect(paintedSpans(host).length).toBe(0)
+
+      layoutReady = true
+      // Multiple rapid scroll events within a single frame schedule only one rAF.
+      act(() => {
+        window.dispatchEvent(new Event("scroll"))
+        window.dispatchEvent(new Event("scroll"))
+        window.dispatchEvent(new Event("scroll"))
+      })
+      expect(rafSpy).toHaveBeenCalledTimes(1)
+      expect(paintedSpans(host).length).toBe(0)
+
+      // Flushing the animation frame recomputes once.
+      act(() => {
+        rafCallbacks.shift()?.(16)
+      })
+      expect(paintedSpans(host).length).toBe(1)
+
+      // Unmounting with a pending scroll frame cancels it cleanly.
+      act(() => {
+        window.dispatchEvent(new Event("scroll"))
+      })
+      expect(rafSpy).toHaveBeenCalledTimes(2)
+      act(() => root.unmount())
+      expect(cancelSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      rafSpy.mockRestore()
+      cancelSpy.mockRestore()
+    }
+  })
 })

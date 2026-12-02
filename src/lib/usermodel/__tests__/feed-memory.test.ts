@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest"
-import { selectFeedPreferenceMemory } from "../feed-memory"
+import {
+  derivePositiveLibrarySignals,
+  mergePreferenceMemories,
+  selectFeedPreferenceMemory,
+  type SavedLibraryPaper,
+} from "../feed-memory"
 import { DEFAULT_RECOMMENDATION_PREFERENCES as prefs, type FeedbackEntry } from "../../recommendation/contract"
 
 const now = new Date("2026-09-05T00:00:00Z")
@@ -39,5 +44,69 @@ describe("feed-specific user memory", () => {
     expect(memories.length).toBeLessThanOrEqual(24)
     expect(JSON.stringify(memories).length).toBeLessThanOrEqual(18_000)
     expect(new Set(memories.map((m) => m.reason)).size).toBe(2)
+  })
+
+  it("derives bounded positive taste signals from saved/highlighted library papers while respecting reset, toggle, and explicit feedback precedence", () => {
+    const libraryPapers: SavedLibraryPaper[] = [
+      {
+        paperKey: "doi:10.1038/s1",
+        title: "Cortical tracking of speech in noise",
+        abstract: "EEG neural tracking in human listeners.",
+        venue: "Nature Neuroscience",
+        topics: ["auditory-attention", "eeg"],
+        at: "2026-09-04T00:00:00.000Z",
+        engagement: "highlighted",
+      },
+      {
+        paperKey: "doi:10.1038/s2",
+        title: "Selective attention in cocktail party settings",
+        venue: "Nature Neuroscience",
+        topics: ["auditory-attention"],
+        at: "2026-09-02T00:00:00.000Z",
+        engagement: "ingested",
+      },
+      {
+        paperKey: "doi:10.1000/explicit-dislike",
+        title: "Disliked saved paper",
+        venue: "Some Journal",
+        topics: ["other"],
+        at: "2026-09-04T00:00:00.000Z",
+        engagement: "saved",
+      },
+    ]
+    const explicitEntries: FeedbackEntry[] = [
+      {
+        paperKey: "doi:10.1000/explicit-dislike",
+        title: "Disliked saved paper",
+        topics: ["other"],
+        reason: "less_like_this",
+        at: "2026-09-04T12:00:00.000Z",
+      },
+    ]
+
+    const derived = derivePositiveLibrarySignals(libraryPapers, explicitEntries, prefs, now, "EEG auditory attention")
+    expect(derived.summary?.topVenues).toEqual(["Nature Neuroscience"])
+    expect(derived.summary?.topTopics[0]).toBe("auditory-attention")
+    expect(derived.memories.map((m) => m.paperKey)).toEqual(["doi:10.1038/s1", "doi:10.1038/s2"])
+    expect(derived.memories[0]).toMatchObject({
+      reason: "more_like_this",
+      source: "library",
+      preference: { facet: "example", effect: "boost" },
+    })
+
+    // Explicit memories always precede implicit library memories when merged.
+    const explicitMem = selectFeedPreferenceMemory(explicitEntries, prefs, now)
+    const merged = mergePreferenceMemories(explicitMem, derived.memories)
+    expect(merged[0].paperKey).toBe("doi:10.1000/explicit-dislike")
+    expect(merged.map((m) => m.paperKey)).toContain("doi:10.1038/s1")
+
+    // Respects learnFromFeedback=false and resetAt cutoff.
+    expect(derivePositiveLibrarySignals(libraryPapers, explicitEntries, { ...prefs, learnFromFeedback: false }, now)).toEqual({
+      memories: [],
+      summary: null,
+    })
+    expect(
+      derivePositiveLibrarySignals(libraryPapers, explicitEntries, { ...prefs, resetAt: "2026-09-04T10:00:00.000Z" }, now),
+    ).toEqual({ memories: [], summary: null })
   })
 })

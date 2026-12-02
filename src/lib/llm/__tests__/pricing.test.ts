@@ -22,6 +22,18 @@ describe("estimateCostUsd", () => {
     expect(estimateCostUsd("gemini-3.5-flash", { inputTokens: 1_000_000, outputTokens: 1_000_000 }))
       .toBeCloseTo(1.5 + 9, 6)
   })
+  it.each([
+    ["gpt-4o", 2.5 + 10],
+    ["gpt-4o-mini", 0.15 + 0.6],
+    ["claude-3-5-haiku", 0.8 + 4],
+    ["claude-3.5-haiku", 0.8 + 4],
+    ["anthropic/claude-3.5-haiku", 0.8 + 4],
+    ["claude-sonnet-4-5", 3 + 15],
+    ["gemini-2.0-flash", 0.1 + 0.4],
+    ["gemini-2.5-pro", 1.25 + 10],
+  ])("prices built-in preset model %s", (model, expected) => {
+    expect(estimateCostUsd(model, { inputTokens: 1_000_000, outputTokens: 1_000_000 })).toBeCloseTo(expected, 6)
+  })
 })
 
 describe("estimateNextCallUsd", () => {

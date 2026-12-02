@@ -6,19 +6,73 @@ import type { Timeline, TimelineItem } from "@/lib/viz/timeline"
 import { topLanes, OTHER_LANE_ID } from "@/lib/viz/layout"
 
 const MAX_LANES = 12
-const ROW_HEIGHT = 36
+const ROW_HEIGHT = 44
 const AXIS_TOP = 28
 const LABEL_WIDTH = 168
+const MAX_LANE_LABEL_CHARS = 22
 const PX_PER_YEAR_MIN = 48
 const PX_PER_YEAR_MAX = 140
 const GUTTER_WIDTH = 84
 const RIGHT_PADDING = 24
 const DOT_RADIUS = 4.5
+const COLLISION_DX = DOT_RADIUS * 2.4
 
-const PAPER_COLOR = "#f97316" // orange
-const FINDING_COLOR = "#2b180a" // espresso
-const SELECTED_RING_COLOR = "var(--color-orange)"
+const PAPER_COLOR = "var(--accent)" // orange
+const FINDING_COLOR = "var(--text-primary)" // espresso (light) / cream (dark)
+const PAPER_SELECTED_RING_COLOR = "var(--text-primary)"
+const FINDING_SELECTED_RING_COLOR = "var(--accent)"
 const SELECTED_RADIUS = DOT_RADIUS + 2
+
+/** Truncates a lane label so long topic titles fit cleanly inside LABEL_WIDTH. */
+export function formatTimelineLaneLabel(title: string, itemCount: number): string {
+  const suffix = ` (${itemCount})`
+  const maxTitle = Math.max(8, MAX_LANE_LABEL_CHARS - suffix.length)
+  const trimmed = title.trim()
+  const clipped = trimmed.length > maxTitle ? `${trimmed.slice(0, maxTitle - 1).trimEnd()}…` : trimmed
+  return `${clipped}${suffix}`
+}
+
+/**
+ * Computes deterministic vertical stacking/jitter offsets for items in a
+ * single timeline lane so same-year / colliding dots never stack on identical
+ * pixels and remain individually hoverable and clickable.
+ */
+export function computeTimelineOffsets(
+  items: ReadonlyArray<{ id: string; x: number }>,
+  rowHeight = ROW_HEIGHT,
+  dotRadius = DOT_RADIUS,
+): Map<string, { dx: number; dy: number }> {
+  const offsets = new Map<string, { dx: number; dy: number }>()
+  if (items.length === 0) return offsets
+  const sorted = [...items].sort((a, b) => a.x - b.x || a.id.localeCompare(b.id))
+  const maxOffset = Math.max(4, rowHeight / 2 - dotRadius - 3)
+
+  const clusters: Array<Array<{ id: string; x: number }>> = []
+  for (const item of sorted) {
+    const current = clusters[clusters.length - 1]
+    if (!current || item.x - current[current.length - 1].x > COLLISION_DX) {
+      clusters.push([item])
+    } else {
+      current.push(item)
+    }
+  }
+
+  for (const cluster of clusters) {
+    const n = cluster.length
+    if (n === 1) {
+      offsets.set(cluster[0].id, { dx: 0, dy: 0 })
+      continue
+    }
+    const stepY = Math.min(dotRadius * 2.1, (maxOffset * 2) / (n - 1))
+    for (let i = 0; i < n; i++) {
+      const dy = (i - (n - 1) / 2) * stepY
+      const dx = n > 4 ? (i % 2 === 0 ? -2.5 : 2.5) : 0
+      offsets.set(cluster[i].id, { dx, dy })
+    }
+  }
+
+  return offsets
+}
 
 /** Fractional year (e.g. 2024.5) from an ISO-ish date string, falling back
  * to the item's own year when the date fails to parse (should be rare —
@@ -162,7 +216,13 @@ export default function TimelineView({ timeline, selectedId = null, onSelect }: 
         {selectedLanes.length === 1 ? "" : "s"}
       </p>
       <div className="border border-border-warm rounded-card bg-light-surface overflow-x-auto">
-        <svg width={totalWidth} height={totalHeight} role="img" aria-label="Field timeline">
+        <svg
+          width={totalWidth}
+          height={totalHeight}
+          role="img"
+          aria-label="Field timeline"
+          onClick={() => onSelect?.(null)}
+        >
           {/* Row backgrounds + lane labels */}
           {selectedLanes.map((lane, i) => {
             const y = AXIS_TOP + i * ROW_HEIGHT
@@ -173,18 +233,21 @@ export default function TimelineView({ timeline, selectedId = null, onSelect }: 
                   y={y}
                   width={totalWidth}
                   height={ROW_HEIGHT}
-                  fill={i % 2 === 0 ? "var(--color-light-surface)" : "var(--color-card-surface)"}
+                  fill={i % 2 === 0 ? "var(--surface-light)" : "var(--surface-card)"}
                   opacity={hoveredLane && hoveredLane !== lane.id ? 0.5 : 1}
                 />
-                <text
-                  x={12}
-                  y={y + ROW_HEIGHT / 2 + 4}
-                  className="text-[12px] fill-espresso"
-                  onMouseEnter={() => setHoveredLane(lane.id)}
-                  onMouseLeave={() => setHoveredLane(null)}
-                >
-                  {lane.title} ({lane.itemCount})
-                </text>
+                <svg x={0} y={y} width={LABEL_WIDTH - 8} height={ROW_HEIGHT}>
+                  <text
+                    x={12}
+                    y={ROW_HEIGHT / 2 + 4}
+                    className="text-[12px] fill-espresso"
+                    onMouseEnter={() => setHoveredLane(lane.id)}
+                    onMouseLeave={() => setHoveredLane(null)}
+                  >
+                    <title>{`${lane.title} (${lane.itemCount})`}</title>
+                    {formatTimelineLaneLabel(lane.title, lane.itemCount)}
+                  </text>
+                </svg>
               </g>
             )
           })}
@@ -195,7 +258,7 @@ export default function TimelineView({ timeline, selectedId = null, onSelect }: 
             y1={AXIS_TOP}
             x2={LABEL_WIDTH + gutterX}
             y2={totalHeight}
-            stroke="var(--color-border-warm)"
+            stroke="var(--border)"
             strokeDasharray="3,3"
           />
           <text
@@ -208,12 +271,12 @@ export default function TimelineView({ timeline, selectedId = null, onSelect }: 
 
           {/* Axis */}
           <g transform={`translate(${LABEL_WIDTH}, ${AXIS_TOP})`}>
-            <line x1={0} y1={0} x2={chartWidth} y2={0} stroke="var(--color-border-warm)" />
+            <line x1={0} y1={0} x2={chartWidth} y2={0} stroke="var(--border)" />
             {ticks.map((year) => {
               const x = scale(year)
               return (
                 <g key={year}>
-                  <line x1={x} y1={-4} x2={x} y2={0} stroke="var(--color-border-warm)" />
+                  <line x1={x} y1={-4} x2={x} y2={0} stroke="var(--border)" />
                   <text x={x} y={-8} textAnchor="middle" className="text-[10px] fill-muted-text">
                     {year}
                   </text>
@@ -227,23 +290,34 @@ export default function TimelineView({ timeline, selectedId = null, onSelect }: 
             const rowCy = AXIS_TOP + i * ROW_HEIGHT + ROW_HEIGHT / 2
             const datedItems = itemsByRow.get(lane.id) ?? []
             const undatedItems = undatedByRow.get(lane.id) ?? []
+            const basePositions = datedItems.map((item) => ({
+              id: item.id,
+              x: LABEL_WIDTH + scale(decimalYear(item)),
+            }))
+            const baseXById = new Map(basePositions.map((p) => [p.id, p.x]))
+            const offsets = computeTimelineOffsets(basePositions)
             return (
               <g key={lane.id}>
                 {datedItems.map((item) => {
-                  const cx = LABEL_WIDTH + scale(decimalYear(item))
+                  const baseX = baseXById.get(item.id) ?? LABEL_WIDTH
+                  const offset = offsets.get(item.id) ?? { dx: 0, dy: 0 }
                   const isSelected = item.id === selectedId
+                  const ringColor = item.type === "paper" ? PAPER_SELECTED_RING_COLOR : FINDING_SELECTED_RING_COLOR
                   return (
                     <circle
                       key={item.id}
-                      cx={cx}
-                      cy={rowCy}
+                      cx={baseX + offset.dx}
+                      cy={rowCy + offset.dy}
                       r={isSelected ? SELECTED_RADIUS : DOT_RADIUS}
                       fill={item.type === "paper" ? PAPER_COLOR : FINDING_COLOR}
-                      stroke={isSelected ? SELECTED_RING_COLOR : "none"}
-                      strokeWidth={isSelected ? 2 : 0}
+                      stroke={isSelected ? ringColor : "none"}
+                      strokeWidth={isSelected ? 2.5 : 0}
                       data-selected={isSelected ? "true" : undefined}
                       className="cursor-pointer"
-                      onClick={() => selectItem(item.id)}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        selectItem(item.id)
+                      }}
                     >
                       <title>{`${displayTitle(String(item.title ?? ""))} (${item.year}) — ${item.type}`}</title>
                     </circle>
@@ -251,6 +325,7 @@ export default function TimelineView({ timeline, selectedId = null, onSelect }: 
                 })}
                 {undatedItems.slice(0, 6).map((item, idx) => {
                   const isSelected = item.id === selectedId
+                  const ringColor = item.type === "paper" ? PAPER_SELECTED_RING_COLOR : FINDING_SELECTED_RING_COLOR
                   return (
                     <circle
                       key={item.id}
@@ -258,11 +333,14 @@ export default function TimelineView({ timeline, selectedId = null, onSelect }: 
                       cy={rowCy}
                       r={isSelected ? SELECTED_RADIUS : DOT_RADIUS}
                       fill={item.type === "paper" ? PAPER_COLOR : FINDING_COLOR}
-                      stroke={isSelected ? SELECTED_RING_COLOR : "none"}
-                      strokeWidth={isSelected ? 2 : 0}
+                      stroke={isSelected ? ringColor : "none"}
+                      strokeWidth={isSelected ? 2.5 : 0}
                       data-selected={isSelected ? "true" : undefined}
                       className="cursor-pointer"
-                      onClick={() => selectItem(item.id)}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        selectItem(item.id)
+                      }}
                     >
                       <title>{`${displayTitle(String(item.title ?? ""))} (undated) — ${item.type}`}</title>
                     </circle>

@@ -125,9 +125,9 @@ export function AcceptanceTable({ acceptance }: { acceptance: SkillAcceptance[] 
   )
 }
 
-/** Status color: red for failed, muted for skipped, default espresso otherwise (ok/degraded). */
+/** Status color: accent-ink for failed, muted for skipped, default espresso otherwise (ok/degraded). */
 function statusClassName(status: OrchestratorRunRecord["status"]): string {
-  if (status === "failed") return "text-red-600"
+  if (status === "failed") return "text-accent-ink"
   if (status === "skipped") return "text-muted-text"
   return "text-espresso"
 }
@@ -198,8 +198,9 @@ export function SpendPanel() {
   }, [])
 
   const handleSaveBudget = async () => {
-    const next = Number(budgetInput)
-    if (!Number.isFinite(next) || next < 0) {
+    const trimmed = budgetInput.trim()
+    const next = Number(trimmed)
+    if (trimmed === "" || !Number.isFinite(next) || next < 0) {
       setError("Budget must be a non-negative number.")
       return
     }
@@ -208,6 +209,7 @@ export function SpendPanel() {
     try {
       await patchSettings({ dailyBudgetUsd: next })
       setBudgetUsd(next)
+      setBudgetInput(String(next))
       setSaveStatus("Saved")
       setTimeout(() => setSaveStatus(null), 2000)
     } catch (e) {
@@ -218,7 +220,7 @@ export function SpendPanel() {
   }
 
   const todayUsd = summary ? summary.today.totalUsd : null
-  const overBudget = todayUsd !== null && budgetUsd > 0 && todayUsd > budgetUsd
+  const overBudget = todayUsd !== null && budgetUsd > 0 && todayUsd >= budgetUsd
   const pct = todayUsd !== null && budgetUsd > 0 ? Math.min(100, (todayUsd / budgetUsd) * 100) : 0
 
   return (
@@ -237,7 +239,7 @@ export function SpendPanel() {
       {loading ? (
         <p className="text-[14px] text-muted-text">Loading…</p>
       ) : error && !summary ? (
-        <p className="text-[13px] text-red-600">{error}</p>
+        <p role="alert" className="text-[13px] text-accent-ink">{error}</p>
       ) : (
         <div className="space-y-6">
           {/* Today vs budget */}
@@ -246,20 +248,20 @@ export function SpendPanel() {
               <span className="text-[13px] text-muted-text font-medium uppercase tracking-[0.06em]">
                 API spend today
               </span>
-              <span className={`text-[14px] font-medium ${overBudget ? "text-red-600" : "text-espresso"}`}>
+              <span className={`text-[14px] font-medium ${overBudget ? "text-accent-ink" : "text-espresso"}`}>
                 {usd(todayUsd)} / {usd(budgetUsd)}
               </span>
             </div>
             {summary?.subscription && <p className="mb-3 text-xs leading-relaxed text-muted-text">Local engines: {summary.subscription.calls} recorded calls across saved history, separate from API spending. Reported tokens: {summary.subscription.inputTokens.toLocaleString()} input, {summary.subscription.outputTokens.toLocaleString()} output. {summary.subscription.unknownUsageCalls > 0 ? `${summary.subscription.unknownUsageCalls} calls have unknown usage. ` : ""}Plan limits are managed by your provider.</p>}
             {todayUsd !== null && <div className="h-2.5 w-full rounded-pill bg-card-surface overflow-hidden">
               <div
-                className={`h-full rounded-pill ${overBudget ? "bg-red-600" : "bg-orange"}`}
+                className={`h-full rounded-pill ${overBudget ? "bg-accent-ink" : "bg-orange"}`}
                 style={{ width: `${overBudget ? 100 : pct}%` }}
               />
             </div>}
             {todayUsd === null && <p className="text-[12px] text-muted-text">Some calls have no known price. The local budget covers known costs only; check your provider’s spending limit.</p>}
             {overBudget && (
-              <p className="mt-1.5 text-[12px] text-red-600">Over daily budget.</p>
+              <p role="alert" className="mt-1.5 text-[12px] text-accent-ink">Over daily budget.</p>
             )}
           </div>
 
@@ -338,7 +340,7 @@ export function SpendPanel() {
               </button>
               {saveStatus && <span className="text-[13px] text-accent-ink">{saveStatus}</span>}
             </div>
-            {error && summary && <p className="mt-2 text-[13px] text-red-600">{error}</p>}
+            {error && summary && <p role="alert" className="mt-2 text-[13px] text-accent-ink">{error}</p>}
           </div>
         </div>
       )}

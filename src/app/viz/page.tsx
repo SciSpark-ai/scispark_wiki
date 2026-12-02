@@ -1,15 +1,24 @@
 "use client"
 
-import { useCallback, useEffect, useState } from "react"
+import { Suspense, useCallback, useEffect, useState } from "react"
+import { useRouter, useSearchParams } from "next/navigation"
 import { getOpenVault } from "@/lib/vault/get-vault"
 import { loadBundle, type Bundle } from "@/lib/vault/bundle"
 import type { VaultStorage } from "@/lib/vault/storage"
 import { loadCitationRefs } from "@/lib/viz/citations"
 import type { CitationRef } from "@/lib/papers/citations-core"
+import { listProjectsRemote } from "@/lib/projects/client"
+import type { ProjectSummary } from "@/lib/projects/types"
 import VizWorkspace from "@/components/viz/VizWorkspace"
+import { LoadingState } from "@/components/ui/LoadingState"
 
-export default function VizPage() {
+function VizPageContent() {
+  const router = useRouter()
+  const searchParams = useSearchParams()
+  const urlProjectId = searchParams.get("project")?.trim() || null
+
   const [bundle, setBundle] = useState<Bundle | null>(null)
+  const [projects, setProjects] = useState<ProjectSummary[]>([])
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [refsByPageId, setRefsByPageId] = useState<Map<string, CitationRef[]> | null>(null)
@@ -28,6 +37,31 @@ export default function VizPage() {
   useEffect(() => {
     refresh().catch((e) => setError(e instanceof Error ? e.message : String(e)))
   }, [refresh])
+
+  useEffect(() => {
+    let cancelled = false
+    listProjectsRemote()
+      .then((list) => {
+        if (!cancelled) setProjects(list)
+      })
+      .catch(() => {
+        if (!cancelled) setProjects([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const handleProjectChange = useCallback(
+    (projectId: string | null) => {
+      const next = new URLSearchParams(searchParams.toString())
+      if (projectId) next.set("project", projectId)
+      else next.delete("project")
+      const qs = next.toString()
+      router.replace?.(qs ? `/viz?${qs}` : "/viz")
+    },
+    [router, searchParams],
+  )
 
   const handleFetchCitations = async () => {
     if (!bundle) return
@@ -53,6 +87,9 @@ export default function VizPage() {
     setError(null)
     try {
       await refresh()
+      listProjectsRemote()
+        .then(setProjects)
+        .catch(() => {})
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
@@ -62,7 +99,7 @@ export default function VizPage() {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {error && <p className="px-6 pt-3 text-[13px] text-red-600 shrink-0">Error: {error}</p>}
+      {error && <p role="alert" className="px-6 pt-3 text-[13px] text-accent-ink shrink-0">Error: {error}</p>}
       <div className="flex-1 min-h-0">
         <VizWorkspace
           bundle={bundle}
@@ -71,8 +108,19 @@ export default function VizPage() {
           onFetchCitations={() => void handleFetchCitations()}
           onRecompute={() => void handleRecompute()}
           busy={busy}
+          projects={projects}
+          initialProjectId={urlProjectId}
+          onProjectChange={handleProjectChange}
         />
       </div>
     </div>
+  )
+}
+
+export default function VizPage() {
+  return (
+    <Suspense fallback={<div className="p-6"><LoadingState label="Loading vault…" /></div>}>
+      <VizPageContent />
+    </Suspense>
   )
 }

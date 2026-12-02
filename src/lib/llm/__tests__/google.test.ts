@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest"
-import { GoogleProvider } from "../providers/google"
-import { LLMAuthError, LLMBadRequestError, LLMRateLimitError, LLMTransientError } from "../types"
+import { GoogleProvider, stripUnsupportedSchemaKeywords } from "../providers/google"
+import { LLMError, LLMAuthError, LLMBadRequestError, LLMRateLimitError, LLMTransientError, isRetryable } from "../types"
 
 function fakeFetch(status: number, body: unknown, responseHeaders?: Record<string, string>): { fn: typeof fetch; captured: { url?: string; init?: RequestInit } } {
   const captured: { url?: string; init?: RequestInit } = {}
@@ -304,5 +304,82 @@ describe("GoogleProvider", () => {
       jsonSchema: schema,
     })
     expect(schema).toEqual(before)
+  })
+
+  it("folds leading assistant messages into systemInstruction so contents start with user", async () => {
+    const { fn, captured } = fakeFetch(200, OK_RESPONSE)
+    await new GoogleProvider("key-test", fn).complete("gemini-2.0-flash", {
+      messages: [
+        { role: "system", content: "system prompt" },
+        { role: "assistant", content: "Hello researcher!" },
+        { role: "user", content: "Hi" },
+      ],
+    })
+    const sent = JSON.parse(String(captured.init?.body))
+    expect(sent.contents).toEqual([{ role: "user", parts: [{ text: "Hi" }] }])
+    expect(sent.systemInstruction.parts[0].text).toContain("Hello researcher!")
+  })
+
+  it("rewrites Zod v4 nullable anyOf schemas into OpenAPI nullable:true and preserves property/$defs names matching stripped keywords", async () => {
+    const { fn, captured } = fakeFetch(200, OK_RESPONSE)
+    const p = new GoogleProvider("key-test", fn)
+    await p.complete("gemini-2.5-pro", {
+      messages: [{ role: "user", content: "extract" }],
+      jsonSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: {
+          mode: { anyOf: [{ type: "string", enum: ["a", "b"] }, { type: "null" }] },
+          nested: { anyOf: [{ $ref: "#/$defs/Item" }, { type: "null" }] },
+          // Property names colliding with unsupported JSON Schema keywords must NOT be stripped.
+          const: { type: "string" },
+          allOf: { type: "number" },
+          $defs: { type: "boolean" },
+        },
+        required: ["mode", "nested", "const", "allOf", "$defs"],
+        additionalProperties: false,
+        $defs: {
+          Item: { type: "object", properties: { name: { type: "string" } }, additionalProperties: false },
+        },
+      },
+    })
+    const sent = JSON.parse(String(captured.init?.body))
+    expect(sent.generationConfig.responseSchema).toEqual({
+      type: "object",
+      properties: {
+        mode: { type: "string", enum: ["a", "b"], nullable: true },
+        nested: { type: "object", properties: { name: { type: "string" } }, nullable: true },
+        const: { type: "string" },
+        allOf: { type: "number" },
+        $defs: { type: "boolean" },
+      },
+      required: ["mode", "nested", "const", "allOf", "$defs"],
+    })
+    // Direct unit check for $defs map preservation when stripUnsupportedSchemaKeywords runs standalone
+    expect(stripUnsupportedSchemaKeywords({
+      type: "object",
+      $defs: { const: { type: "string", additionalProperties: false }, oneOf: { type: "number" } },
+    })).toEqual({
+      type: "object",
+      $defs: { const: { type: "string" }, oneOf: { type: "number" } },
+    })
+  })
+
+  it("wires req.signal to abort requests as non-retryable LLMError while keeping timeout retryable", async () => {
+    const midFlight = new AbortController()
+    const hangingFetch = ((_url: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true })
+      })) as typeof fetch
+    const p = new GoogleProvider("key-test", hangingFetch, 10_000)
+    const pending = p.complete("gemini-2.0-flash", { messages: [{ role: "user", content: "hi" }], signal: midFlight.signal })
+    midFlight.abort()
+    const err = await pending.catch((e) => e)
+    expect(err).toBeInstanceOf(LLMError)
+    expect(isRetryable(err)).toBe(false)
+
+    const shortTimeout = new GoogleProvider("key-test", hangingFetch, 10)
+    await expect(shortTimeout.complete("gemini-2.0-flash", { messages: [{ role: "user", content: "hi" }] }))
+      .rejects.toThrow(LLMTransientError)
   })
 })

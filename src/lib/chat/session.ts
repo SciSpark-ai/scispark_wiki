@@ -29,6 +29,10 @@ export interface ChatMessage {
   /** Assistant only: selected pages whose context was shortened or omitted by
    * the deterministic per-page/total context budgets. */
   truncatedPageIds?: string[]
+  /** Assistant only: deterministic system/guidance notice (never saveable as a KB query page). */
+  systemNotice?: boolean
+  /** Assistant only: structured kind for actionable empty-state or routing notices. */
+  noticeKind?: "empty-kb" | "empty-project" | "tool-clarify" | "tool-unavailable"
   /** Assistant only: set when the answer failed; carries the real reason. */
   error?: string
 }
@@ -134,6 +138,12 @@ function isChatMessageShape(value: unknown): value is ChatMessage {
     isOptionalBoolean(v.selectionFallback) &&
     (v.skippedPageIds === undefined || isStringArray(v.skippedPageIds)) &&
     (v.truncatedPageIds === undefined || isStringArray(v.truncatedPageIds)) &&
+    isOptionalBoolean(v.systemNotice) &&
+    (v.noticeKind === undefined ||
+      v.noticeKind === "empty-kb" ||
+      v.noticeKind === "empty-project" ||
+      v.noticeKind === "tool-clarify" ||
+      v.noticeKind === "tool-unavailable") &&
     isOptionalString(v.error)
   )
 }
@@ -165,18 +175,29 @@ function isChatSessionShape(value: unknown, expectedId: string): value is ChatSe
   )
 }
 
+/** Shared validation for tolerant history reads and authoritative linked reads. */
+function parseSession(raw: string, id: string): ChatSession {
+  const parsed: unknown = JSON.parse(raw)
+  if (!isChatSessionShape(parsed, id)) throw new Error("Invalid conversation data")
+  return parsed
+}
+
+/** Missing linked conversations are optional; corrupt or unreadable ones are not. */
+export async function loadSessionStrict(storage: VaultStorage, id: string): Promise<ChatSession | null> {
+  const raw = await storage.read(sessionPath(id))
+  return raw == null ? null : parseSession(raw, id)
+}
+
 /**
  * Loads one session by id. Returns null for a missing file, unparseable
  * JSON, or a payload that does not fully match `ChatSession` — corruption
- * reads as absent, never as a thrown error.
+ * reads as absent. Storage read failures still propagate.
  */
 export async function loadSession(storage: VaultStorage, id: string): Promise<ChatSession | null> {
   const raw = await storage.read(sessionPath(id))
   if (raw == null) return null
   try {
-    const parsed: unknown = JSON.parse(raw)
-    if (!isChatSessionShape(parsed, id)) return null
-    return parsed
+    return parseSession(raw, id)
   } catch {
     return null
   }

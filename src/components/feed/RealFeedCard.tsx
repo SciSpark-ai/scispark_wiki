@@ -1,6 +1,7 @@
 "use client"
 
-import { useState, type KeyboardEvent } from "react"
+import { useState, type KeyboardEvent, type MouseEvent } from "react"
+import Link from "next/link"
 import { useRouter } from "next/navigation"
 import type { FeedItem } from "@/lib/skills/feed"
 import type { VaultStorage } from "@/lib/vault/storage"
@@ -41,7 +42,17 @@ export function RealFeedCard({ item, storage, saved, onSave }: {
   const metaLine = venueYearLine(paper.venue, paper.year)
   const tldr = item.tldr ?? paper.abstract?.replace(/^abstract\s*:?\s*/i, "").split(". ")[0]
   const tags = feedTopicLabels(item.tags ?? [], paper.fields)
-  function goToPaper() { router.push(`/paper/${paperSlug(paper)}`) }
+  const paperHref = `/paper/${paperSlug(paper)}`
+  function goToPaper() { router.push(paperHref) }
+  function handleCardClick(event: MouseEvent<HTMLDivElement>) {
+    if (event.defaultPrevented) return
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+    const selectedText = typeof window !== "undefined" ? window.getSelection()?.toString().trim() : ""
+    if (selectedText) return
+    const target = event.target instanceof Element ? event.target : null
+    if (target?.closest('a, button, summary, details, input, textarea, select, [role="alert"]')) return
+    goToPaper()
+  }
   function handleCardKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); goToPaper() }
   }
@@ -53,7 +64,7 @@ export function RealFeedCard({ item, storage, saved, onSave }: {
     catch (failure) { setSaveError(failure instanceof Error ? failure.message : "This paper could not be saved.") }
     finally { setSaving(false) }
   }
-  return <Card onClick={goToPaper} onKeyDown={handleCardKeyDown} role="link" tabIndex={0}
+  return <Card onClick={handleCardClick} onKeyDown={handleCardKeyDown} role="link" tabIndex={0}
     className="flex cursor-pointer flex-col overflow-hidden p-0 transition-shadow hover:shadow-sm">
     <div data-paper-category={category} className={`relative isolate flex flex-wrap items-center justify-between gap-2 overflow-hidden px-4 py-2 text-[12px] text-espresso ${CATEGORY_COLOR[category]}`}>
       <GrainOverlay intensity="light" />
@@ -61,7 +72,15 @@ export function RealFeedCard({ item, storage, saved, onSave }: {
       {publication && <span className="relative rounded-badge border border-border-warm bg-light-surface px-2 py-0.5 text-[11px]">{publication}</span>}
     </div>
     <div className="flex flex-1 flex-col gap-3 px-4 py-4">
-      <h3 className="font-heading text-[19px] leading-snug tracking-heading-card text-espresso line-clamp-3">{title}</h3>
+      <h3 className="font-heading text-[19px] leading-snug tracking-heading-card text-espresso line-clamp-3">
+        <Link
+          href={paperHref}
+          onClick={(event) => event.stopPropagation()}
+          className="text-inherit no-underline underline-offset-4 hover:underline focus:outline-none focus-visible:underline"
+        >
+          {title}
+        </Link>
+      </h3>
       {tldr && <p className="text-[13px] leading-relaxed text-espresso line-clamp-3">{tldr}</p>}
       {item.ranking && <RecommendationDetails ranking={item.ranking} />}
       {tags.length > 0 && <div className="flex flex-wrap gap-1.5">{tags.map((tag) => <Chip key={tag}>{tag}</Chip>)}</div>}
@@ -75,7 +94,16 @@ export function RealFeedCard({ item, storage, saved, onSave }: {
           <PaperFeedback paperKey={key} title={title} />
         </div>
       </div>
-      {saveError && <p role="alert" className="text-[12px] text-espresso">{saveError}</p>}
+      {saveError && (
+        <p
+          role="alert"
+          onClick={(event) => event.stopPropagation()}
+          onKeyDown={(event) => event.stopPropagation()}
+          className="text-[12px] text-accent-ink"
+        >
+          {saveError}
+        </p>
+      )}
     </div>
   </Card>
 }

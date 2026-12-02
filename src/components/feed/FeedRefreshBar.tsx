@@ -38,6 +38,7 @@ export function FeedRefreshBar({
   variant = "compact",
   onComplete,
   feedGeneratedAt,
+  projectId = null,
 }: {
   storage?: VaultStorage
   onUpdated: (feed: FeedResult) => void
@@ -45,7 +46,9 @@ export function FeedRefreshBar({
   variant?: "compact" | "initialization"
   onComplete?: (feed: FeedResult) => void
   feedGeneratedAt?: string
+  projectId?: string | null
 }) {
+  const normalizedProjectId = projectId ?? null
   const [state, setState] = useState<RefreshState>({ status: "checking" })
   const openSettings = useUIStore((state) => state.openSettingsModal)
   const [elapsedSeconds, setElapsedSeconds] = useState(0)
@@ -54,6 +57,7 @@ export function FeedRefreshBar({
   const observer = useRef<AbortController | null>(null)
   const callbacks = useRef({ onUpdated, onComplete })
   useEffect(() => { callbacks.current = { onUpdated, onComplete } }, [onUpdated, onComplete])
+  useEffect(() => { initiallyLoadedFeed.current = feedGeneratedAt ?? "" }, [feedGeneratedAt])
 
   const complete = useCallback((feed: FeedResult) => {
     setState({ status: "done", costUsd: feed.costUsd, billingMode: feed.billingMode, engine: feed.engine, unranked: feed.recommendation?.status === "unranked" })
@@ -66,7 +70,7 @@ export function FeedRefreshBar({
     observer.current = controller
     void resumeFeedRefresh((stage, startedAt) => {
       if (!controller.signal.aborted) setState({ status: "running", phase: stage && STAGE_ORDER.includes(stage) ? stage : "memory", startedAt: startedAt ?? Date.now() })
-    }, fetch, controller.signal, initiallyLoadedFeed.current).then((feed) => {
+    }, fetch, controller.signal, initiallyLoadedFeed.current, normalizedProjectId ?? undefined).then((feed) => {
       if (controller.signal.aborted) return
       if (feed) complete(feed)
       else setState({ status: "idle" })
@@ -75,7 +79,7 @@ export function FeedRefreshBar({
     })
     // Detach the page's observer. The server owns and persists the active run.
     return () => controller.abort()
-  }, [complete])
+  }, [complete, normalizedProjectId])
 
   useEffect(() => {
     if (state.status !== "running") return
@@ -98,12 +102,12 @@ export function FeedRefreshBar({
 
       const feed = await refreshFeed((stage, serverStartedAt) => {
         if (!signal.aborted) setState({ status: "running", phase: stage && STAGE_ORDER.includes(stage) ? stage : "memory", startedAt: serverStartedAt ?? startedAt })
-      }, fetch, signal)
+      }, fetch, signal, normalizedProjectId ?? undefined)
       if (!signal.aborted) complete(feed)
     } catch (err) {
       if (!signal.aborted) setState({ status: "error", message: err instanceof Error ? err.message : String(err) })
     }
-  }, [complete])
+  }, [complete, normalizedProjectId])
 
   useEffect(() => {
     if (!autoStart || autoStarted.current || state.status !== "idle") return

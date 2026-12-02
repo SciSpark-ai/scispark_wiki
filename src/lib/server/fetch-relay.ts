@@ -13,18 +13,32 @@ export const RELAY_ALLOWED_HOSTS = [
   "biorxiv.org",
   "medrxiv.org",
   "openalex.org",
+  "frontiersin.org",
+  "escholarship.org",
+  "plos.org",
+  "elifesciences.org",
+  "mdpi.com",
+  "biomedcentral.com",
+  "springeropen.com",
+  "nature.com",
+  "aclanthology.org",
+  "proceedings.mlr.press",
+  "openreview.net",
+  "proceedings.neurips.cc",
+  "hal.science",
+  "zenodo.org",
+  "osf.io",
+  "peerj.com",
+  "jmir.org",
+  "hindawi.com",
+  "wiley.com",
 ]
-
-// arXiv's own bulk API endpoint predates their https rollout and is still
-// commonly linked as http:// - it is the single carve-out for the
-// https-only rule.
-const HTTP_EXCEPTION_HOST = "export.arxiv.org"
 
 const MAX_REDIRECT_HOPS = 3
 const DEFAULT_MAX_BYTES = 50_000_000
 
-const IP_BUCKET_CAPACITY = 20
-const IP_BUCKET_REFILL_PER_SEC = 0.5
+const IP_BUCKET_CAPACITY = 120
+const IP_BUCKET_REFILL_PER_SEC = 10
 const RATE_LIMIT_RETRY_AFTER_SECONDS = "5"
 
 // Raster image types cover paper figures relayed for the in-app reader
@@ -41,6 +55,16 @@ const ALLOWED_CONTENT_TYPES = new Set([
   "image/jpeg",
   "image/gif",
   "image/webp",
+])
+
+// Document content types that browsers can parse and execute scripts from if
+// navigated directly or embedded in a frame on our loopback origin. Sandboxing
+// and framing denial block script execution in browser navigation/iframe
+// contexts while leaving fetch() body reads completely unaffected.
+const SANDBOXED_DOCUMENT_TYPES = new Set([
+  "text/html",
+  "application/xml",
+  "text/xml",
 ])
 
 const RELAY_CACHE_CONTROL = "public, s-maxage=3600"
@@ -86,9 +110,7 @@ function parseUrl(raw: string | null): URL | null {
  * port (only default ports; non-default ports are the unpinned SSRF class).
  */
 function rejectionStatus(url: URL): number | null {
-  const isHttps = url.protocol === "https:"
-  const isHttpException = url.protocol === "http:" && url.hostname === HTTP_EXCEPTION_HOST
-  if (!isHttps && !isHttpException) return 403
+  if (url.protocol !== "https:") return 403
   if (url.username || url.password) return 403
   // Europe PMC's documented OA lookup/XML API only; not arbitrary EBI paths.
   const europePmcApi = url.hostname === "www.ebi.ac.uk"
@@ -125,9 +147,8 @@ function capStream(maxBytes: number): TransformStream<Uint8Array, Uint8Array> {
  * public paper full texts. Every rule here is a security boundary:
  *
  * 1. IP rate limit checked first, before any network call.
- * 2. The URL must parse, use https (except http for export.arxiv.org),
- *    carry no userinfo, and target an allowlisted host (exact or subdomain
- *    match - never substring `includes`).
+ * 2. The URL must parse, use https, carry no userinfo, and target an
+ *    allowlisted host (exact or subdomain match - never substring `includes`).
  * 3. Upstream is fetched with redirect: "manual"; each 3xx hop is resolved
  *    and re-validated against the same rules, up to 3 hops.
  * 4. The final response's Content-Type must be one of a small allowlist;
@@ -177,6 +198,8 @@ export async function handleFetchRelay(
       const location = response.headers.get("location")
       if (!location) break // Redirect with no Location: treat as the final (non-redirect) response.
 
+      await response.body?.cancel().catch(() => {})
+
       if (hops >= MAX_REDIRECT_HOPS) {
         return Response.json(ERROR_FORBIDDEN, { status: 403 })
       }
@@ -204,6 +227,7 @@ export async function handleFetchRelay(
   const contentType = response.headers.get("content-type") ?? ""
   const contentTypePrefix = contentType.split(";")[0].trim().toLowerCase()
   if (!ALLOWED_CONTENT_TYPES.has(contentTypePrefix)) {
+    await response.body?.cancel().catch(() => {})
     return Response.json(ERROR_UNSUPPORTED_TYPE, { status: 415 })
   }
 
@@ -212,6 +236,10 @@ export async function handleFetchRelay(
   // Belt-and-suspenders for the image types above: the browser must never
   // re-interpret a relayed body as something scriptable on our origin.
   outHeaders.set("X-Content-Type-Options", "nosniff")
+  if (SANDBOXED_DOCUMENT_TYPES.has(contentTypePrefix)) {
+    outHeaders.set("Content-Security-Policy", "sandbox")
+    outHeaders.set("X-Frame-Options", "DENY")
+  }
   // Deliberately NOT copying upstream Content-Length: the byte cap can abort
   // the stream mid-body, which would make an advertised length wrong (and an
   // upstream could lie about it in the first place). Chunked transfer

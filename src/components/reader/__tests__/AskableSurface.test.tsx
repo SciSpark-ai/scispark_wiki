@@ -142,6 +142,7 @@ describe("AskableSurface", () => {
     expect(host.querySelectorAll('[role="toolbar"]')).toHaveLength(1)
     expect(host.textContent).toContain("Save to note")
     act(() => findBubbleButton(host, "Save to note").click())
+    await flush()
     expect(host.querySelector('[role="toolbar"]')).toBeNull()
     expect(picker.host.textContent).toContain("Research")
     expect(createProjectNoteRemote).not.toHaveBeenCalled()
@@ -242,6 +243,65 @@ describe("AskableSurface", () => {
 
     expect(host.querySelector('[role="dialog"]')).not.toBeNull()
     expect(host.textContent).toContain("changeset conflict: index.md changed")
+  })
+
+  it("dismisses SelectionBubble when document receives scispark-dismiss-selection", () => {
+    const { host, getRenderProps } = renderSurface()
+    act(() => getRenderProps().onHtmlSelectionChange(SELECTION))
+    expect(host.querySelector('[role="toolbar"]')).not.toBeNull()
+
+    act(() => {
+      document.dispatchEvent(new CustomEvent("scispark-dismiss-selection"))
+    })
+    expect(host.querySelector('[role="toolbar"]')).toBeNull()
+  })
+
+  it("renders the Idea captured toast with semantic tokens, close button, and auto-dismiss timer", async () => {
+    captureIdeaAsNoteMock.mockResolvedValue({ changesetId: "cs2", path: "wiki/notes/toast-test.md" })
+
+    const { host, getRenderProps } = renderSurface()
+    act(() => getRenderProps().onHtmlSelectionChange(SELECTION))
+    act(() => findBubbleButton(host, "Capture idea").click())
+    act(() => findButton(host, "Save").click())
+    await flush()
+
+    const toast = host.querySelector<HTMLElement>('[role="status"]')
+    expect(toast).not.toBeNull()
+    expect(toast?.className).toContain("bg-light-surface")
+    expect(toast?.className).toContain("text-espresso")
+    expect(toast?.className).not.toContain("bg-espresso")
+    expect(toast?.className).not.toContain("text-white")
+
+    // Close button immediately dismisses the toast.
+    const closeBtn = toast?.querySelector<HTMLButtonElement>('button[aria-label="Dismiss notice"]')
+    expect(closeBtn).not.toBeNull()
+    act(() => {
+      closeBtn!.click()
+    })
+    expect(host.querySelector('[role="status"]')).toBeNull()
+  })
+
+  it("auto-dismisses the Idea captured toast after timeout and cleans up timer on unmount", async () => {
+    vi.useFakeTimers()
+    try {
+      captureIdeaAsNoteMock.mockResolvedValue({ changesetId: "cs3", path: "wiki/notes/auto-dismiss.md" })
+
+      const { host, getRenderProps } = renderSurface()
+      act(() => getRenderProps().onHtmlSelectionChange(SELECTION))
+      act(() => findBubbleButton(host, "Capture idea").click())
+      await act(async () => {
+        findButton(host, "Save").click()
+        await Promise.resolve()
+      })
+
+      expect(host.querySelector('[role="status"]')).not.toBeNull()
+      act(() => {
+        vi.advanceTimersByTime(6000)
+      })
+      expect(host.querySelector('[role="status"]')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
 })

@@ -22,10 +22,126 @@ function freshDeps(overrides: Partial<Parameters<typeof handleResolve>[1]> = {})
 }
 
 describe("handleResolve", () => {
-  it("returns 503 when the email is not configured", async () => {
-    const result = await handleResolve("10.1038/nature12373", freshDeps({ email: undefined }))
-    expect(result.status).toBe(503)
-    expect(result.body).toEqual({ error: "resolver not configured" })
+  it("falls back to OpenAlex when UNPAYWALL_EMAIL is not configured (never returns 503)", async () => {
+    const seenUrls: string[] = []
+    const fetchFn = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+      seenUrls.push(url)
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          open_access: { is_oa: true, oa_url: "https://www.frontiersin.org/articles/10.3389/fchbi.2026.1996838/full" },
+          primary_location: {
+            is_oa: true,
+            landing_page_url: "https://www.frontiersin.org/articles/10.3389/fchbi.2026.1996838/full",
+            pdf_url: "https://www.frontiersin.org/articles/10.3389/fchbi.2026.1996838/pdf",
+          },
+        }),
+      }
+    }) as unknown as typeof fetch
+
+    const result = await handleResolve("10.3389/fchbi.2026.1996838", freshDeps({ email: undefined, fetchFn }))
+    expect(result.status).toBe(200)
+    expect(result.body).toEqual({
+      doi: "10.3389/fchbi.2026.1996838",
+      isOa: true,
+      oaUrl: "https://www.frontiersin.org/articles/10.3389/fchbi.2026.1996838/full",
+      htmlUrl: "https://www.frontiersin.org/articles/10.3389/fchbi.2026.1996838/full",
+      pdfUrl: "https://www.frontiersin.org/articles/10.3389/fchbi.2026.1996838/pdf",
+      source: "openalex",
+    })
+    expect(seenUrls).toHaveLength(1)
+    expect(seenUrls[0]).toContain("https://api.openalex.org/works/https://doi.org/10.3389/fchbi.2026.1996838")
+  })
+
+  it("falls back to OpenAlex and Europe PMC when Unpaywall returns 503", async () => {
+    const fetchFn = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes("api.unpaywall.org")) {
+        return { ok: false, status: 503, json: async () => ({ error: "unavailable" }) }
+      }
+      if (url.includes("api.openalex.org")) {
+        return { ok: true, status: 404, json: async () => ({}) }
+      }
+      if (url.includes("ebi.ac.uk/europepmc")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            resultList: {
+              result: [
+                {
+                  doi: "10.3389/fchbi.2026.1996838",
+                  pmcid: "PMC1234567",
+                  isOpenAccess: "Y",
+                  fullTextUrlList: {
+                    fullTextUrl: [
+                      {
+                        availabilityCode: "OA",
+                        documentStyle: "pdf",
+                        url: "https://europepmc.org/articles/PMC1234567?pdf=render",
+                      },
+                      {
+                        availabilityCode: "OA",
+                        documentStyle: "html",
+                        url: "https://europepmc.org/articles/PMC1234567",
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          }),
+        }
+      }
+      throw new Error(`Unexpected URL: ${url}`)
+    }) as unknown as typeof fetch
+
+    const result = await handleResolve("10.3389/fchbi.2026.1996838", freshDeps({ email: "me@example.com", fetchFn }))
+    expect(result.status).toBe(200)
+    expect(result.body).toEqual({
+      doi: "10.3389/fchbi.2026.1996838",
+      isOa: true,
+      oaUrl: "https://europepmc.org/articles/PMC1234567",
+      htmlUrl: "https://europepmc.org/articles/PMC1234567",
+      pdfUrl: "https://europepmc.org/articles/PMC1234567?pdf=render",
+      source: "europepmc",
+    })
+  })
+
+  it("returns 200 with source 'none' when a valid DOI has no open PDF/HTML in any fallback", async () => {
+    const fetchFn = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes("api.openalex.org")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            open_access: { is_oa: false, oa_url: null },
+            primary_location: { is_oa: false, landing_page_url: "https://paywalled.example/paper", pdf_url: null },
+          }),
+        }
+      }
+      return { ok: true, status: 200, json: async () => ({ resultList: { result: [] } }) }
+    }) as unknown as typeof fetch
+
+    const deps = freshDeps({ email: undefined, fetchFn })
+    const result = await handleResolve("10.1016/j.closed.2026.0001", deps)
+    expect(result.status).toBe(200)
+    expect(result.body).toEqual({
+      doi: "10.1016/j.closed.2026.0001",
+      isOa: false,
+      oaUrl: null,
+      pdfUrl: null,
+      htmlUrl: null,
+      source: "none",
+    })
+    // Cached on second call (no repeat upstream requests).
+    const cached = await handleResolve("10.1016/j.closed.2026.0001", deps)
+    expect(cached.status).toBe(200)
+    expect(cached.body).toEqual(result.body)
+    expect(fetchFn).toHaveBeenCalledTimes(2)
   })
 
   it("returns 400 for a doi missing the 10. prefix", async () => {

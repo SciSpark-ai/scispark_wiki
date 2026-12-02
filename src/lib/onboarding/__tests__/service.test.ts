@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { MemoryVaultStorage } from "../../vault/memory-storage"
 import { DEFAULT_SETTINGS, saveSettings } from "../../llm/settings"
 import { MockProvider } from "../../llm/mock-provider"
+import { AnthropicProvider } from "../../llm/providers/anthropic"
+import { GoogleProvider } from "../../llm/providers/google"
 import type { LLMResult } from "../../llm/types"
 import { advanceOnboarding, getOnboardingState } from "../service"
 import { draftAnswers, initialRecord, ONBOARDING_PATH } from "../contract"
@@ -134,5 +136,54 @@ describe("adaptive onboarding service", () => {
     }
     await advanceOnboarding(storage, { action: "message", revision: null, message: "Ada" }, { providerOverride: { strong: provider }, onText: (text) => seen.push(text) })
     expect(seen).toContain("Which research")
+  })
+  it("sends a user-first conversation with sanitized schema to Anthropic and Gemini on Turn 1", async () => {
+    const replyPayload = { message: "Nice to meet you, Ada! What research fields do you work in?", draft: { ...draft, role: "", fields: "", diversity: null, learnFromFeedback: null }, question: "research" }
+
+    // Turn 1 against real AnthropicProvider wire formatting
+    let anthropicBody: Record<string, unknown> | undefined
+    const anthropicFetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      anthropicBody = JSON.parse(String(init?.body)) as Record<string, unknown>
+      return new Response(JSON.stringify({
+        id: "msg_1", type: "message", role: "assistant", model: "claude-sonnet-5",
+        content: [{ type: "text", text: JSON.stringify(replyPayload) }],
+        stop_reason: "end_turn", usage: { input_tokens: 100, output_tokens: 50 },
+      }), { status: 200, headers: { "content-type": "application/json" } })
+    }) as typeof fetch
+    const resAnthropic = await advanceOnboarding(storage, { action: "message", revision: null, message: "Call me Ada" }, {
+      providerOverride: { strong: new AnthropicProvider("sk-ant-test", anthropicFetch) },
+    })
+    expect(resAnthropic.state.messages[0].role).toBe("assistant")
+    expect(resAnthropic.state.messages[1].content).toBe("Call me Ada")
+    expect((anthropicBody?.messages as Array<{ role: string }>)[0].role).toBe("user")
+    expect(String(anthropicBody?.system ?? "")).toContain("What should I call you?")
+    const anthropicSchema = (anthropicBody?.output_config as { format: { schema: Record<string, unknown> } }).format.schema
+    expect(anthropicSchema).not.toHaveProperty("$schema")
+    expect((anthropicSchema.properties as Record<string, Record<string, unknown>>).message).not.toHaveProperty("maxLength")
+
+    // Turn 1 against real GoogleProvider wire formatting on a fresh vault
+    const googleStorage = new MemoryVaultStorage()
+    await saveSettings(googleStorage, { ...DEFAULT_SETTINGS, keys: { google: "goog-test" }, tierModels: { fast: { provider: "google", model: "gemini-2.0-flash" }, strong: { provider: "google", model: "gemini-2.5-pro" } } })
+    let googleBody: Record<string, unknown> | undefined
+    const googleFetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      googleBody = JSON.parse(String(init?.body)) as Record<string, unknown>
+      return new Response(JSON.stringify({
+        candidates: [{ content: { role: "model", parts: [{ text: JSON.stringify(replyPayload) }] }, finishReason: "STOP" }],
+        usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 50 },
+        modelVersion: "gemini-2.5-pro",
+      }), { status: 200, headers: { "content-type": "application/json" } })
+    }) as typeof fetch
+    const resGoogle = await advanceOnboarding(googleStorage, { action: "message", revision: null, message: "Call me Ada" }, {
+      providerOverride: { strong: new GoogleProvider("goog-test", googleFetch) },
+    })
+    expect(resGoogle.state.question).toBe("research")
+    expect((googleBody?.contents as Array<{ role: string }>)[0].role).toBe("user")
+    const googleSchema = (googleBody?.generationConfig as { responseSchema: { properties: { draft: { properties: Record<string, Record<string, unknown>> } } } }).responseSchema
+    expect(googleSchema.properties.draft.properties.diversity).toEqual({
+      type: "string", enum: ["focused", "balanced", "exploratory"], nullable: true,
+    })
+    expect(googleSchema.properties.draft.properties.learnFromFeedback).toEqual({
+      type: "boolean", nullable: true,
+    })
   })
 })

@@ -4,6 +4,7 @@ import {
   trendingWindowLabels,
   rankHeatingTopics,
   selectTopicCandidates,
+  isOpenAlexBackfillSpike,
   MIN_RECENT_COUNT,
   MIN_PRIOR_COUNT,
   MAX_LEADERBOARD_TOPICS,
@@ -393,5 +394,59 @@ describe("rankHeatingTopics: growth is a share of the corpus, not a raw count", 
         expect(row.growth === null || Number.isFinite(row.growth)).toBe(true)
       }
     }
+  })
+})
+
+describe("rankHeatingTopics: OpenAlex bulk-reindexing backfill spike filter", () => {
+  it("REGRESSION (live UAT): rejects a +10,640% / 49,544-paper OpenAlex backfill spike while keeping normal growth", () => {
+    const out = rankHeatingTopics(
+      [
+        {
+          discipline: "Physics and Astronomy",
+          recent: [
+            { key: "T-fusion-backfill", label: "Magnetic confinement fusion research", count: 49544 },
+            { key: "T-normal-growth", label: "Quantum Error Correction", count: 180 },
+            { key: "T-steady-large", label: "Condensed Matter Physics", count: 2400 },
+          ],
+        },
+      ],
+      priors([
+        ["T-fusion-backfill", 461],
+        ["T-normal-growth", 72],
+        ["T-steady-large", 2000],
+      ]),
+      corpus("Physics and Astronomy", 120000, 120000),
+    )
+
+    expect(out.map((t) => t.key)).toEqual(["T-normal-growth", "T-steady-large"])
+    expect(out.find((t) => t.key === "T-fusion-backfill")).toBeUndefined()
+  })
+
+  it("rejects sudden discipline-share takeovers (>25% from <2%) and massive zero-prior backfills, while keeping genuine emerging topics", () => {
+    const out = rankHeatingTopics(
+      [
+        d("Mathematics", [
+          ["share-takeover", 400], // 400/1200 = 33.3% vs 15/1200 = 1.25%
+          ["zero-prior-backfill", 3000], // huge zero-prior dump
+          ["genuine-new", 35], // real emerging topic
+          ["fast-real-topic", 120], // +1,400% growth at small realistic volume (120 < 2000, share 10% <= 25%)
+        ]),
+      ],
+      priors([
+        ["share-takeover", 15],
+        ["zero-prior-backfill", 0],
+        ["genuine-new", 0],
+        ["fast-real-topic", 8],
+      ]),
+      corpus("Mathematics", 1200, 1200),
+    )
+
+    expect(out.map((t) => t.key)).toEqual(["genuine-new", "fast-real-topic"])
+    expect(
+      isOpenAlexBackfillSpike({ recentCount: 49544, recentShare: 0.41, priorShare: 0.004, growth: 106.4 }),
+    ).toBe(true)
+    expect(
+      isOpenAlexBackfillSpike({ recentCount: 120, recentShare: 0.01, priorShare: 0.001, growth: 9.0 }),
+    ).toBe(false)
   })
 })

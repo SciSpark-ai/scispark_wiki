@@ -90,4 +90,34 @@ describe("stripRedundantSynthesisSections", () => {
     expect(stripped).toContain("## Links")
     expect(stripped).toContain("- DOI: 10.1000/example")
   })
+
+  it("strips ## Digest alongside # Title and ## Abstract when stripDigest is true", () => {
+    const body = [
+      "# Ear-EEG for Auditory Attention Decoding",
+      "",
+      "## Digest",
+      "",
+      "Duplicate digest text already shown in PaperDigestView.",
+      "",
+      "## Abstract",
+      "",
+      "We study ear-EEG in this paper.",
+      "",
+      "## Links",
+      "",
+      "- arXiv: https://arxiv.org/abs/2409.08710",
+      "",
+    ].join("\n")
+
+    const stripped = stripRedundantSynthesisSections(body, { stripDigest: true })
+
+    expect(stripped).not.toContain("# Ear-EEG")
+    expect(stripped).not.toContain("## Digest")
+    expect(stripped).not.toContain("Duplicate digest text")
+    expect(stripped).not.toContain("## Abstract")
+    expect(stripped).not.toContain("We study ear-EEG")
+    expect(stripped).toContain("## Links")
+    expect(stripped).toContain("- arXiv: https://arxiv.org/abs/2409.08710")
+    expect(stripped).not.toContain("\n\n\n")
+  })
 })

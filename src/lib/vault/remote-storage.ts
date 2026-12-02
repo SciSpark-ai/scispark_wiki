@@ -80,4 +80,31 @@ export class RemoteVaultStorage implements VaultStorage {
     const { paths } = (await res.json()) as { paths: string[] }
     return paths
   }
+
+  /** Batch-reads UTF-8 files under `prefix` in a single request via
+   * `/api/vault/bundle` to avoid N+1 per-file HTTP waterfalls. Falls back to
+   * `list` + `read` if a test double does not expose `/api/vault/bundle`. */
+  async readPrefix(
+    prefix: string,
+    options?: { ext?: string },
+  ): Promise<Array<{ path: string; content: string }>> {
+    const extQuery = options?.ext ? `&ext=${encodeURIComponent(options.ext)}` : ""
+    const res = await this.fetchFn(
+      `${this.base}/api/vault/bundle?prefix=${encodeURIComponent(prefix)}${extQuery}`,
+      { method: "GET" },
+    )
+    if (res.status === 404) {
+      const paths = await this.list(prefix)
+      const out: Array<{ path: string; content: string }> = []
+      for (const path of paths) {
+        if (options?.ext && !path.endsWith(options.ext)) continue
+        const content = await this.read(path)
+        if (content !== null) out.push({ path, content })
+      }
+      return out
+    }
+    if (!res.ok) throw new Error(await errorMessageFor(res))
+    const { files } = (await res.json()) as { files: Array<{ path: string; content: string }> }
+    return files
+  }
 }

@@ -216,7 +216,7 @@
 }
 
 .reader-surface a {
-  color: var(--color-orange);
+  color: var(--color-accent-ink);
   text-decoration: underline;
   text-underline-offset: 2px;
   cursor: default; /* links are inert — clicks are intercepted in HtmlSurface */

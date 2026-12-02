@@ -76,6 +76,7 @@ function buildSystemPrompt(): string {
     "Rules:",
     "- Preserve every user-written line unless the activity evidence contradicts it.",
     "- profile.md changes rarely — update it only for durable facts (role, research fields, long-term goals), never for transient activity.",
+    "- Never alter or remove the `## Recommendation settings` section of profile.md — preserve it verbatim.",
     "- interests.md moves topics between its Active, Rising, and Fading sections based on the activity evidence, and cites that evidence in parentheses (e.g. \"(3 ingests this week)\").",
     "- feedback.md is user-owned: return it unchanged unless the activity shows a standing instruction being repeatedly contradicted. In that case, append a single `> Suggestion:` blockquote at the end of the page — never edit or remove the user's own lines.",
     "- Never invent activity that isn't present in the provided context.",
@@ -116,6 +117,72 @@ export async function consolidationDue(storage: VaultStorage): Promise<boolean> 
   const marker = await readMarker(storage)
   const count = await countEventsSince(storage, marker?.lastTs ?? null)
   return count >= CONSOLIDATION_MIN_EVENTS
+}
+
+const RECOMMENDATION_SETTINGS_HEADING = "## Recommendation settings"
+
+function findRecommendationSettingsBounds(lines: string[]): { start: number; end: number } | null {
+  const start = lines.findIndex((line) => line.trim().toLowerCase() === RECOMMENDATION_SETTINGS_HEADING.toLowerCase())
+  if (start < 0) return null
+  let end = lines.length
+  for (let i = start + 1; i < lines.length; i++) {
+    if (/^##\s/.test(lines[i])) {
+      end = i
+      break
+    }
+  }
+  return { start, end }
+}
+
+/**
+ * Deterministically preserves the existing `## Recommendation settings` section
+ * from `profile.md` across consolidation writes so settings like
+ * `learnFromFeedback: false`, `resetAt`, and `diversity` can never be silently
+ * mutated or wiped by LLM consolidation output.
+ */
+export function preserveRecommendationSettingsSection(beforeProfile: string | null, afterProfile: string): string {
+  if (beforeProfile === null || beforeProfile === afterProfile) return afterProfile
+  const beforeLines = beforeProfile.split("\n")
+  const beforeBounds = findRecommendationSettingsBounds(beforeLines)
+  if (!beforeBounds) return afterProfile
+
+  const preservedSection = beforeLines.slice(beforeBounds.start, beforeBounds.end)
+  while (preservedSection.length > 1 && preservedSection[preservedSection.length - 1].trim() === "") {
+    preservedSection.pop()
+  }
+
+  const afterLines = afterProfile.split("\n")
+  const afterBounds = findRecommendationSettingsBounds(afterLines)
+  let restored: string
+  if (afterBounds) {
+    const existingAfterSection = afterLines.slice(afterBounds.start, afterBounds.end)
+    while (existingAfterSection.length > 1 && existingAfterSection[existingAfterSection.length - 1].trim() === "") {
+      existingAfterSection.pop()
+    }
+    if (
+      existingAfterSection[0]?.trim() === RECOMMENDATION_SETTINGS_HEADING &&
+      existingAfterSection.join("\n").trim() === preservedSection.join("\n").trim()
+    ) {
+      return afterProfile
+    }
+    const prefix = afterLines.slice(0, afterBounds.start)
+    const suffix = afterLines.slice(afterBounds.end)
+    const combined = [
+      ...prefix,
+      ...preservedSection,
+      ...(suffix.length > 0 ? ["", ...suffix] : []),
+    ]
+    restored = combined.join("\n")
+    if (afterProfile.endsWith("\n") && !restored.endsWith("\n")) restored += "\n"
+  } else {
+    const trimmedAfter = afterProfile.trimEnd()
+    const suffixNewline = afterProfile.endsWith("\n") || beforeProfile.endsWith("\n") ? "\n" : ""
+    restored = trimmedAfter
+      ? `${trimmedAfter}\n\n${preservedSection.join("\n")}${suffixNewline}`
+      : `${preservedSection.join("\n")}${suffixNewline}`
+  }
+
+  return restored.trim() === beforeProfile.trim() ? beforeProfile : restored
 }
 
 /**
@@ -173,8 +240,9 @@ async function runConsolidationOwned(
   }
 
   const current = await readUserModel(storage)
+  const nextProfile = preserveRecommendationSettingsSection(current.profile, run.output.profile)
   const candidates: Array<{ path: string; before: string | null; after: string }> = [
-    { path: USER_MODEL_PATHS.profile, before: current.profile, after: run.output.profile },
+    { path: USER_MODEL_PATHS.profile, before: current.profile, after: nextProfile },
     { path: USER_MODEL_PATHS.interests, before: current.interests, after: run.output.interests },
     { path: USER_MODEL_PATHS.feedback, before: current.feedback, after: run.output.feedback },
   ]

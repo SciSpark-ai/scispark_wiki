@@ -45,8 +45,8 @@ function OpenProfileShell({ children }: AppShellProps) {
         </main>
       </div>
       <SelectionToNoteBubble />
-      {/* Sparky is already in the onboarding panel; avoid covering its composer. */}
-      {pathname !== "/onboarding" && !pathname.startsWith("/chat") && pathname !== "/papers" && <CompanionMascot />}
+      {/* Sparky is already in the onboarding/setup flow; avoid covering its composer and actions. */}
+      {pathname !== "/onboarding" && pathname !== "/setup" && !pathname.startsWith("/chat") && pathname !== "/papers" && <CompanionMascot />}
       <SettingsModal />
       <ThemeApplier />
       <NavHistoryTracker />

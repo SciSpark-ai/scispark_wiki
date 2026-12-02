@@ -50,14 +50,23 @@ for (const viewport of viewports) {
         "Mostly auditory neuroscience, but bring in computational methods and reproducible research from nearby fields. ".repeat(3),
         "Yes, remember my feedback",
       ]
+      const expectedReplies = [
+        "What research are you working on, Ada?",
+        "What questions or methods would you like to follow?",
+        "Should I stay close to your research, or bring in ideas from nearby fields?",
+        "Should I remember your thumbs-up and thumbs-down feedback",
+      ]
       for (const [index, answer] of answers.entries()) {
         await composer.fill(answer)
         // Let the final answer persist, then lose its response. The normal GET
         // recovery must populate the form without replaying the paid turn.
+        let dropped = false
         if (index === 4) await page.route("**/api/onboarding", async (route) => {
+          if (dropped || route.request().method() !== "POST") return route.continue()
+          dropped = true
           await route.fetch()
           await route.abort("failed")
-        }, { times: 1 })
+        })
         const turn = index === 4 ? null : page.waitForResponse((response) => response.url().endsWith("/api/onboarding") && response.request().method() === "POST")
         await composer.press("Enter")
         if (index === 0) {
@@ -66,8 +75,14 @@ for (const viewport of viewports) {
           await expect(card.getByRole("log")).toContainText("What research")
           await expect(composer).toBeDisabled()
         }
-        if (turn) await (await turn).finished()
-        else await expect(page.getByRole("form", { name: "Review your research profile" })).toBeVisible()
+        if (turn) {
+          const res = await turn
+          expect(res.ok()).toBe(true)
+          await expect(card.getByRole("log")).toContainText(expectedReplies[index])
+        } else {
+          await expect(page.getByRole("form", { name: "Review your research profile" })).toBeVisible()
+          await page.unroute("**/api/onboarding")
+        }
         await expect(composer).toBeEnabled()
         await expectContainedChat(page)
         const current = (await card.boundingBox())!
@@ -109,7 +124,7 @@ for (const viewport of viewports) {
     } finally {
       if (before === null) await storage.delete(ONBOARDING_PATH)
       else await storage.write(ONBOARDING_PATH, before)
-      await request.put("/api/settings", { data: { ui: { theme } } })
+      await request.put("/api/settings", { data: { ui: { theme } } }).catch(() => {})
     }
   })
 }

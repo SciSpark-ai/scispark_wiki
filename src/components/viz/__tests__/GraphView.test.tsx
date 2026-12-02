@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest"
+import { describe, it, expect, vi } from "vitest"
 import {
   nodeSize,
   MIN_NODE_SIZE,
@@ -7,6 +7,8 @@ import {
   FALLBACK_COMMUNITY_PALETTE,
   communityColorVarName,
   communityColor,
+  isNodeDimmed,
+  activeGraphFocus,
 } from "../graph-style"
 import { labelThresholdForRatio } from "../labels"
 
@@ -111,5 +113,31 @@ describe("communityColor", () => {
 describe("FALLBACK_COMMUNITY_PALETTE", () => {
   it("has exactly VIZ_CAT_COUNT entries", () => {
     expect(FALLBACK_COMMUNITY_PALETTE.length).toBe(VIZ_CAT_COUNT)
+  })
+})
+
+describe("isNodeDimmed & activeGraphFocus (C9 filtered-focus crash guard)", () => {
+  it("guards hasNode(focus) before calling areNeighbors so filtering out a selected/hovered node never throws", () => {
+    const areNeighbors = vi.fn(() => {
+      throw new Error("NotFoundGraphError: focus node missing")
+    })
+    const hasNode = (id: string) => id === "node-a"
+
+    expect(isNodeDimmed("node-a", "filtered-out-hover", null, hasNode, areNeighbors)).toBe(false)
+    expect(isNodeDimmed("node-a", null, "filtered-out-selected", hasNode, areNeighbors)).toBe(false)
+    expect(areNeighbors).not.toHaveBeenCalled()
+    expect(activeGraphFocus("filtered-out-hover", null, hasNode)).toBeNull()
+    expect(activeGraphFocus(null, "filtered-out-selected", hasNode)).toBeNull()
+  })
+
+  it("dims non-neighbors when focus is present in the graph and keeps selected node undimmed", () => {
+    const nodes = new Set(["a", "b", "c"])
+    const hasNode = (id: string) => nodes.has(id)
+    const areNeighbors = (x: string, y: string) => (x === "a" && y === "b") || (x === "b" && y === "a")
+
+    expect(isNodeDimmed("b", "a", null, hasNode, areNeighbors)).toBe(false)
+    expect(isNodeDimmed("c", "a", null, hasNode, areNeighbors)).toBe(true)
+    expect(isNodeDimmed("c", "a", "c", hasNode, areNeighbors)).toBe(false)
+    expect(activeGraphFocus("a", null, hasNode)).toBe("a")
   })
 })

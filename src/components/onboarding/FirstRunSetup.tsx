@@ -12,7 +12,7 @@ import { loadFeed, type FeedResult } from "@/lib/skills/feed-cache"
 import { checkLocalEngine } from "@/lib/engines/client"
 import { loadRedactedSettings } from "@/lib/llm/settings-client"
 
-type SetupPhase = "checking" | "connect" | "initializing" | "ready" | "error"
+type SetupPhase = "checking" | "connect" | "profile" | "initializing" | "ready" | "error"
 
 const STEPS = [
   { id: "connect", label: "Connect your AI", detail: "Use an API key or a local AI engine.", icon: KeyRound },
@@ -45,6 +45,7 @@ export function FirstRunSetup() {
         const connected = engine && engine !== "api" ? (await checkLocalEngine(engine)).state === "ready" : !!settings.keys[provider]?.present
         if (cancelled) return
         if (connected && onboarded) setPhase("initializing")
+        else if (connected && !onboarded) setPhase("profile")
         else setPhase("connect")
       } catch (caught) {
         if (!cancelled) {
@@ -58,7 +59,7 @@ export function FirstRunSetup() {
     }
   }, [router])
 
-  const currentStep = phase === "connect" || phase === "checking" ? 0 : 2
+  const currentStep = phase === "connect" || phase === "checking" ? 0 : phase === "profile" ? 1 : 2
 
   return (
     <div className="flex min-h-full flex-col justify-center bg-page-warm px-4 py-8 sm:px-8 sm:py-12">
@@ -107,6 +108,26 @@ export function FirstRunSetup() {
 
             {phase === "connect" && (
               <ConnectAiCard firstRun onConnected={() => hasProfile ? setPhase("initializing") : router.push("/onboarding")} />
+            )}
+
+            {phase === "profile" && (
+              <section className="rounded-[18px] border border-border-warm bg-light-surface p-7 sm:p-9">
+                <span className="flex h-12 w-12 items-center justify-center rounded-full bg-orange text-on-accent">
+                  <Sparkles size={22} aria-hidden="true" />
+                </span>
+                <h2 className="mt-5 font-heading text-[28px] text-espresso">Your AI is connected.</h2>
+                <p className="mt-2 max-w-[560px] text-[14px] leading-relaxed text-muted-text">
+                  Next, tell Sparky about your research interests so your feed and companion are personalized to you.
+                </p>
+                <div className="mt-6 flex flex-wrap items-center gap-4">
+                  <Link href="/onboarding" className="inline-flex rounded-pill bg-orange px-5 py-2.5 text-[14px] font-medium text-on-accent hover:bg-orange/90">
+                    Continue to Meet Sparky
+                  </Link>
+                  <button type="button" onClick={() => setPhase("connect")} className="text-[13px] text-muted-text hover:text-espresso">
+                    Change AI provider
+                  </button>
+                </div>
+              </section>
             )}
 
             {phase === "initializing" && (

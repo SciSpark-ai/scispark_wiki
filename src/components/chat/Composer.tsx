@@ -1,16 +1,18 @@
 "use client"
 
-import type { KeyboardEvent } from "react"
+import type { KeyboardEvent, ReactNode } from "react"
 import { ArrowUp } from "lucide-react"
-import { Button } from "@/components/ui/Button"
 
 export interface ComposerProps {
   value: string
   onChange: (value: string) => void
   onSubmit: () => void
   busy: boolean
+  /** Disables submission without locking the textarea (e.g. while picking a search source). */
+  submitDisabled?: boolean
   placeholder?: string
   welcome?: boolean
+  leading?: ReactNode
 }
 
 /**
@@ -31,8 +33,8 @@ export interface ComposerProps {
  * CaptureIdeaCard's implicit form submit) — fixed here only; worth a
  * dedicated pass to close it everywhere.
  */
-export function Composer({ value, onChange, onSubmit, busy, welcome = false, placeholder = "Ask about your knowledge base…" }: ComposerProps) {
-  const canSubmit = !busy && value.trim() !== ""
+export function Composer({ value, onChange, onSubmit, busy, submitDisabled = false, welcome = false, placeholder = "Ask about your knowledge base…", leading }: ComposerProps) {
+  const canSubmit = !busy && !submitDisabled && value.trim() !== ""
 
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (e.key !== "Enter" || e.shiftKey) return
@@ -42,7 +44,7 @@ export function Composer({ value, onChange, onSubmit, busy, welcome = false, pla
   }
 
   return (
-    <div className={welcome ? "flex items-end gap-3 rounded-[24px] border border-border-warm bg-light-surface p-4 shadow-sm focus-within:ring-2 focus-within:ring-accent-ink" : "flex items-end gap-2"}>
+    <div className={`rounded-[20px] border border-border-warm bg-light-surface p-3 shadow-sm focus-within:border-accent-ink ${welcome ? "sm:p-4" : ""}`}>
       <textarea
         value={value}
         onChange={(e) => onChange(e.target.value)}
@@ -51,12 +53,15 @@ export function Composer({ value, onChange, onSubmit, busy, welcome = false, pla
         rows={2}
         placeholder={placeholder}
         aria-label="Message Sparky"
-        className={welcome ? "min-w-0 flex-1 resize-none bg-transparent px-1 py-2 text-[16px] leading-6 text-espresso outline-none placeholder:text-muted-text disabled:opacity-50" : "min-w-0 flex-1 resize-none rounded-[12px] border border-border-warm bg-light-surface focus:outline-2 focus:outline-accent-ink px-3 py-2 text-[14px] text-espresso tracking-body disabled:opacity-50"}
+        className={`block w-full resize-none bg-transparent px-1 py-1 text-espresso outline-none placeholder:text-muted-text disabled:opacity-50 ${welcome ? "text-[16px] leading-6" : "text-[14px] leading-5 tracking-body"}`}
       />
-      {welcome ? <button type="button" aria-label="Send" onClick={onSubmit} disabled={!canSubmit}
-        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-orange text-on-accent focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-accent-ink disabled:opacity-40">
-        <ArrowUp size={20} aria-hidden="true" />
-      </button> : <Button onClick={onSubmit} disabled={!canSubmit}>Send</Button>}
+      <div className="mt-2 flex items-center justify-between gap-3">
+        <div className="flex min-h-10 min-w-0 flex-wrap items-center gap-2">{leading}</div>
+        <button type="button" aria-label="Send" onClick={onSubmit} disabled={!canSubmit}
+          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-orange text-on-accent focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-accent-ink disabled:opacity-40">
+          <ArrowUp size={20} aria-hidden="true" />
+        </button>
+      </div>
     </div>
   )
 }

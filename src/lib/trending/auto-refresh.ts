@@ -5,6 +5,7 @@ import type { CountFn } from "./counts"
 import type { TopicGroupFn, TopWorksFn } from "../papers/node-search"
 import { readUserModel } from "../usermodel/pages"
 import { effectiveTrackedFields } from "./fields"
+import { shouldRederiveAnchors } from "./anchors"
 import { loadTrendingSettings } from "./settings"
 import { loadBoard, isStale, anchorsMatchBoard } from "./cache"
 import { runTrendingBoard } from "./dashboard"
@@ -86,11 +87,17 @@ export async function maybeAutoRefreshTrending(
   ])
   const fields = effectiveTrackedFields(tSettings.fields, userModel.interests)
   if (fields.length === 0 && tSettings.anchors.length === 0) return "no-fields"
-  const scopeStale = tSettings.anchors.length > 0 && !anchorsMatchBoard(cached, tSettings.anchors)
+  const needsRederive = tSettings.anchors.length > 0 && shouldRederiveAnchors(tSettings, fields.map((f) => f.label))
+  const scopeStale = needsRederive || (tSettings.anchors.length > 0 && !anchorsMatchBoard(cached, tSettings.anchors))
   if (!isStale(cached, tSettings.cadence, now()) && !scopeStale) return "fresh"
   const rawMarker = await readFailureMarker(storage)
+  const cachedIsTotalOutage =
+    cached != null && cached.topics.length === 0 && cached.breakouts.length === 0 && Boolean(cached.dataError)
   const marker =
-    rawMarker != null && cached != null && new Date(cached.generatedAt).getTime() > new Date(rawMarker.lastFailureAt).getTime()
+    rawMarker != null &&
+    cached != null &&
+    !cachedIsTotalOutage &&
+    new Date(cached.generatedAt).getTime() > new Date(rawMarker.lastFailureAt).getTime()
       ? null // a successful refresh happened after the recorded failure — marker obsolete
       : rawMarker
 
@@ -100,7 +107,7 @@ export async function maybeAutoRefreshTrending(
   }
 
   try {
-    await runTrendingBoard(storage, {
+    const board = await runTrendingBoard(storage, {
       fields,
       topWorksFn: deps.topWorksFn,
       topicGroupFn: deps.topicGroupFn,
@@ -110,6 +117,9 @@ export async function maybeAutoRefreshTrending(
       providerOverride: deps.providerOverride,
       now: deps.now,
     })
+    if (board.topics.length === 0 && board.breakouts.length === 0 && board.dataError) {
+      throw new Error(board.dataError)
+    }
     try {
       await storage.delete(REFRESH_FAILURE_PATH)
     } catch {

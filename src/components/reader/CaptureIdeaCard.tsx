@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useRef, useState, type CSSProperties, type FormEvent } from "react"
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent } from "react"
 
 export interface CaptureIdeaCardProps {
   /** The passage being captured (snapshotted by ReaderView when the user
@@ -20,6 +20,7 @@ export interface CaptureIdeaCardProps {
 
 const MIN_EDGE_MARGIN = 8
 const VERTICAL_GAP = 12
+const CARD_WIDTH_FALLBACK = 320
 
 /**
  * Inline replacement for the old `window.prompt("Add a thought…")` in the
@@ -39,11 +40,34 @@ export default function CaptureIdeaCard({
   onCancel,
 }: CaptureIdeaCardProps) {
   const [thought, setThought] = useState("")
+  const cardRef = useRef<HTMLDivElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
 
   useEffect(() => {
     textareaRef.current?.focus()
   }, [])
+
+  useLayoutEffect(() => {
+    const card = cardRef.current
+    if (!card) return
+    const rect = card.getBoundingClientRect()
+    const width = rect.width || CARD_WIDTH_FALLBACK
+    const height = rect.height || 0
+    const maxLeft = Math.max(MIN_EDGE_MARGIN, window.innerWidth - width - MIN_EDGE_MARGIN)
+    const left = Math.max(MIN_EDGE_MARGIN, Math.min(anchorLeft, maxLeft))
+
+    const desiredTop = anchorTop + VERTICAL_GAP
+    const maxTop = Math.max(MIN_EDGE_MARGIN, window.innerHeight - height - MIN_EDGE_MARGIN)
+    let top = desiredTop
+    if (height > 0 && desiredTop > maxTop) {
+      const aboveTop = anchorTop - height - VERTICAL_GAP
+      top = aboveTop >= MIN_EDGE_MARGIN ? aboveTop : maxTop
+    }
+    top = Math.max(MIN_EDGE_MARGIN, Math.min(top, maxTop))
+
+    card.style.left = `${left}px`
+    card.style.top = `${top}px`
+  }, [anchorTop, anchorLeft, error])
 
   function handleSubmit(e: FormEvent) {
     e.preventDefault()
@@ -60,10 +84,11 @@ export default function CaptureIdeaCard({
 
   return (
     <div
+      ref={cardRef}
       role="dialog"
       aria-label="Capture idea"
       style={style}
-      className="w-[320px] rounded-card border border-border-warm bg-light-surface shadow-lg px-3 py-3"
+      className="w-[320px] max-w-[calc(100vw-16px)] rounded-card border border-border-warm bg-light-surface shadow-lg px-3 py-3"
       onKeyDown={(e) => {
         if (e.key === "Escape") onCancel()
       }}
@@ -78,10 +103,10 @@ export default function CaptureIdeaCard({
           onChange={(e) => setThought(e.target.value)}
           placeholder="Add a thought (optional)…"
           rows={3}
-          className="text-[13px] text-espresso border border-border-warm rounded-card px-3 py-2 bg-card-surface"
+          className="text-[13px] text-espresso border border-border-warm rounded-[12px] px-3 py-2 bg-card-surface"
         />
         {error && (
-          <div className="text-[12px]/[16px] text-red-600" role="alert">
+          <div className="text-[12px]/[16px] text-accent-ink" role="alert">
             Couldn&apos;t save: {error}
           </div>
         )}

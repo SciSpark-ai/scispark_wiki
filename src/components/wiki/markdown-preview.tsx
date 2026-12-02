@@ -43,45 +43,174 @@ export function preprocessWikilinks(body: string, bundle: Bundle): string {
   })
 }
 
-const INLINE_RE = /`([^`]+)`|\[([^\]]+)\]\(([^)]+)\)|\*\*([^*]+)\*\*|\*([^*]+)\*/g
+const ASCII_ALNUM_RE = /[A-Za-z0-9]/
+const WHITESPACE_RE = /\s/
+
+function isSpace(ch: string | undefined): boolean {
+  return ch !== undefined && WHITESPACE_RE.test(ch)
+}
+
+function isAsciiAlnum(ch: string | undefined): boolean {
+  return ch !== undefined && ASCII_ALNUM_RE.test(ch)
+}
+
+function parseCodeSpan(text: string, start: number): { content: string; end: number } | null {
+  if (text[start] !== "`") return null
+  const close = text.indexOf("`", start + 1)
+  if (close === -1 || close === start + 1) return null
+  return { content: text.slice(start + 1, close), end: close + 1 }
+}
+
+function parseMarkdownLink(text: string, start: number): { label: string; href: string; end: number } | null {
+  if (text[start] !== "[") return null
+  const closeBracket = text.indexOf("]", start + 1)
+  if (closeBracket === -1 || closeBracket === start + 1) return null
+  if (text[closeBracket + 1] !== "(") return null
+  const nestedOpen = text.indexOf("[", start + 1)
+  if (nestedOpen !== -1 && nestedOpen < closeBracket) return null
+
+  let depth = 1
+  let j = closeBracket + 2
+  while (j < text.length && depth > 0) {
+    const ch = text[j]
+    if (WHITESPACE_RE.test(ch)) return null
+    if (ch === "\\" && j + 1 < text.length && (text[j + 1] === "(" || text[j + 1] === ")")) {
+      j += 2
+      continue
+    }
+    if (ch === "(") depth++
+    else if (ch === ")") depth--
+    j++
+  }
+  if (depth !== 0) return null
+  const rawHref = text.slice(closeBracket + 2, j - 1)
+  if (!rawHref) return null
+  const href = rawHref.replace(/\\([()])/g, "$1")
+  return { label: text.slice(start + 1, closeBracket), href, end: j }
+}
+
+function parseBold(text: string, start: number): { content: string; end: number } | null {
+  if (text[start] !== "*" || text[start + 1] !== "*") return null
+  const firstInner = text[start + 2]
+  if (!firstInner || isSpace(firstInner) || firstInner === "*") return null
+  let searchFrom = start + 2
+  while (searchFrom < text.length) {
+    const close = text.indexOf("**", searchFrom)
+    if (close === -1) return null
+    const lastInner = text[close - 1]
+    if (close > start + 2 && !isSpace(lastInner) && lastInner !== "*") {
+      return { content: text.slice(start + 2, close), end: close + 2 }
+    }
+    searchFrom = close + 2
+  }
+  return null
+}
+
+function parseItalic(text: string, start: number): { content: string; end: number } | null {
+  if (text[start] !== "*" || text[start + 1] === "*") return null
+  const prev = text[start - 1]
+  const next = text[start + 1]
+  // Require left-flanking non-whitespace opener and reject ASCII-alphanumeric
+  // adjacency so math/multiplication (`2 * 3 * 4`, `a * b`, `2*(x+1)+3*(y+1)`)
+  // never becomes an accidental <em> span.
+  if (!next || isSpace(next) || next === "*" || isAsciiAlnum(prev)) return null
+  let searchFrom = start + 1
+  while (searchFrom < text.length) {
+    const close = text.indexOf("*", searchFrom)
+    if (close === -1) return null
+    if (text[close + 1] === "*") {
+      searchFrom = close + 2
+      continue
+    }
+    const beforeClose = text[close - 1]
+    const afterClose = text[close + 1]
+    if (close > start + 1 && !isSpace(beforeClose) && beforeClose !== "*" && !isAsciiAlnum(afterClose)) {
+      return { content: text.slice(start + 1, close), end: close + 1 }
+    }
+    searchFrom = close + 1
+  }
+  return null
+}
 
 function renderInline(text: string, keyPrefix: string, links: boolean): ReactNode[] {
   const nodes: ReactNode[] = []
-  let lastIndex = 0
+  let plainStart = 0
+  let pos = 0
   let i = 0
-  for (const m of text.matchAll(INLINE_RE)) {
-    if (m.index > lastIndex) nodes.push(text.slice(lastIndex, m.index))
-    const key = `${keyPrefix}-${i++}`
-    if (m[1] !== undefined) {
-      nodes.push(
-        <code key={key} className="px-1 py-0.5 bg-card-surface rounded-[4px] text-[13px] font-mono">
-          {m[1]}
-        </code>,
-      )
-    } else if (m[2] !== undefined) {
-      const href = m[3]
-      if (!links || !/^(?:https?:\/\/|\/(?!\/)|#)/i.test(href)) {
-        nodes.push(m[2]); lastIndex = m.index + m[0].length; continue
-      }
-      nodes.push(
-        href.startsWith("/") ? (
-          <Link key={key} href={href} className="text-accent-ink hover:underline">
-            {m[2]}
-          </Link>
-        ) : (
-          <a key={key} href={href} target={href.startsWith("#") ? undefined : "_blank"} rel="noreferrer" className="text-accent-ink hover:underline">
-            {m[2]}
-          </a>
-        ),
-      )
-    } else if (m[4] !== undefined) {
-      nodes.push(<strong key={key}>{m[4]}</strong>)
-    } else if (m[5] !== undefined) {
-      nodes.push(<em key={key}>{m[5]}</em>)
-    }
-    lastIndex = m.index + m[0].length
+  const flushPlain = (end: number) => {
+    if (end > plainStart) nodes.push(text.slice(plainStart, end))
   }
-  if (lastIndex < text.length) nodes.push(text.slice(lastIndex))
+
+  while (pos < text.length) {
+    const ch = text[pos]
+    if (ch === "`") {
+      const code = parseCodeSpan(text, pos)
+      if (code) {
+        flushPlain(pos)
+        const key = `${keyPrefix}-${i++}`
+        nodes.push(
+          <code key={key} className="px-1 py-0.5 bg-card-surface rounded-[4px] text-[13px] font-mono">
+            {code.content}
+          </code>,
+        )
+        pos = code.end
+        plainStart = pos
+        continue
+      }
+    } else if (ch === "[") {
+      const link = parseMarkdownLink(text, pos)
+      if (link) {
+        flushPlain(pos)
+        const key = `${keyPrefix}-${i++}`
+        if (!links || !/^(?:https?:\/\/|\/(?!\/)|#)/i.test(link.href)) {
+          nodes.push(link.label)
+        } else {
+          nodes.push(
+            link.href.startsWith("/") ? (
+              <Link key={key} href={link.href} className="text-accent-ink hover:underline">
+                {link.label}
+              </Link>
+            ) : (
+              <a
+                key={key}
+                href={link.href}
+                target={link.href.startsWith("#") ? undefined : "_blank"}
+                rel="noreferrer"
+                className="text-accent-ink hover:underline"
+              >
+                {link.label}
+              </a>
+            ),
+          )
+        }
+        pos = link.end
+        plainStart = pos
+        continue
+      }
+    } else if (ch === "*") {
+      const bold = parseBold(text, pos)
+      if (bold) {
+        flushPlain(pos)
+        const key = `${keyPrefix}-${i++}`
+        nodes.push(<strong key={key}>{bold.content}</strong>)
+        pos = bold.end
+        plainStart = pos
+        continue
+      }
+      const italic = parseItalic(text, pos)
+      if (italic) {
+        flushPlain(pos)
+        const key = `${keyPrefix}-${i++}`
+        nodes.push(<em key={key}>{italic.content}</em>)
+        pos = italic.end
+        plainStart = pos
+        continue
+      }
+    }
+    pos++
+  }
+
+  flushPlain(text.length)
   return nodes
 }
 
@@ -101,6 +230,13 @@ function Heading({ level, children }: { level: number; children: ReactNode }) {
 
 const HEADING_LINE_RE = /^(#{1,6})\s+(.+)$/
 const LIST_LINE_RE = /^([-*]|\d+\.)\s+(.+)$/
+const TABLE_SEPARATOR_RE = /^\|(?:\s*:?-+:?\s*\|)+\s*$/
+
+function isTableStart(lines: string[], index: number): boolean {
+  const header = lines[index]?.trim() ?? ""
+  const separator = lines[index + 1]?.trim() ?? ""
+  return header.startsWith("|") && TABLE_SEPARATOR_RE.test(separator)
+}
 
 /** Renders `markdown` as React nodes. See module doc comment for scope. */
 export function renderMarkdown(markdown: string, { links = true, preserveLineBreaks = false }: { links?: boolean; preserveLineBreaks?: boolean } = {}): ReactNode {
@@ -118,14 +254,14 @@ export function renderMarkdown(markdown: string, { links = true, preserveLineBre
       continue
     }
 
-    if (line.startsWith("|") && /^\|[\s:|-]+\|\s*$/.test(lines[i + 1] ?? "")) {
+    if (isTableStart(lines, i)) {
       const cells = (s: string) => s.trim().slice(1, -1).split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"))
       const headings = cells(line)
       i += 2
       const rows: string[][] = []
-      while (i < lines.length && lines[i].startsWith("|")) rows.push(cells(lines[i++]))
+      while (i < lines.length && lines[i].trim().startsWith("|")) rows.push(cells(lines[i++]))
       const k = key++
-      blocks.push(<div key={`b-${k}`} className="my-4 overflow-x-auto"><table className="min-w-[640px] border-collapse text-left text-xs leading-relaxed text-espresso"><thead><tr>{headings.map((h, j) => <th key={j} className="border-b border-border-warm px-3 py-2 font-medium">{inline(h, `th-${k}-${j}`)}</th>)}</tr></thead><tbody>{rows.map((row, j) => <tr key={j}>{row.map((c, n) => <td key={n} className="min-w-[110px] max-w-[280px] border-b border-border-warm px-3 py-3 align-top">{inline(c, `td-${k}-${j}-${n}`)}</td>)}</tr>)}</tbody></table></div>)
+      blocks.push(<div key={`b-${k}`} className="my-4 max-w-full overflow-x-auto"><table className="w-full min-w-[480px] border-collapse text-left text-xs leading-relaxed text-espresso"><thead><tr>{headings.map((h, j) => <th key={j} className="border-b border-border-warm px-3 py-2 font-medium">{inline(h, `th-${k}-${j}`)}</th>)}</tr></thead><tbody>{rows.map((row, j) => <tr key={j}>{row.map((c, n) => <td key={n} className="max-w-[280px] border-b border-border-warm px-3 py-3 align-top">{inline(c, `td-${k}-${j}-${n}`)}</td>)}</tr>)}</tbody></table></div>)
       continue
     }
 
@@ -197,7 +333,8 @@ export function renderMarkdown(markdown: string, { links = true, preserveLineBre
       lines[i].trim() !== "" &&
       !lines[i].startsWith("```") &&
       !HEADING_LINE_RE.test(lines[i]) &&
-      !LIST_LINE_RE.test(lines[i])
+      !LIST_LINE_RE.test(lines[i]) &&
+      !isTableStart(lines, i)
     ) {
       paraLines.push(lines[i])
       i++

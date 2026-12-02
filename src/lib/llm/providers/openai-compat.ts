@@ -2,8 +2,9 @@ import { parseJsonLoosely } from "../json"
 import type { LLMProvider, LLMRequest, LLMResult } from "../types"
 import { readSseData } from "../sse"
 import {
-  LLMAuthError, LLMBadRequestError, LLMRateLimitError, LLMTransientError,
+  LLMError, LLMAuthError, LLMBadRequestError, LLMRateLimitError, LLMTransientError,
 } from "../types"
+import { sanitizeJsonSchema } from "./schema-sanitize"
 
 // Per-request wall-clock ceiling for an LLM HTTP call. Chosen generously — a
 // strong-tier completion legitimately runs tens of seconds — so it never trips a
@@ -94,7 +95,7 @@ export class OpenAICompatProvider implements LLMProvider {
                 // emits optional fields outside `required`; strict:true would 400 on
                 // any schema using `.optional()`.
                 strict: false,
-                schema: stripSchemaKeyword(req.jsonSchema),
+                schema: sanitizeJsonSchema(req.jsonSchema),
               },
             },
           }
@@ -102,11 +103,11 @@ export class OpenAICompatProvider implements LLMProvider {
     }
 
     // Abort the whole request (connection, headers, AND body read) if it
-    // exceeds `timeoutMs`. The timer stays armed until this method exits via the
-    // `finally`, so a provider that streams headers then stalls on the body is
-    // caught too, not just a pre-header hang.
+    // exceeds `timeoutMs` or the caller cancels via `req.signal`.
+    if (req.signal?.aborted) throw new LLMError("AI request cancelled.")
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), this.timeoutMs)
+    const signal = req.signal ? AbortSignal.any([req.signal, controller.signal]) : controller.signal
     try {
       let res: Response
       try {
@@ -127,9 +128,10 @@ export class OpenAICompatProvider implements LLMProvider {
               : {}),
           },
           body: JSON.stringify(body),
-          signal: controller.signal,
+          signal,
         })
       } catch (e) {
+        if (req.signal?.aborted) throw new LLMError("AI request cancelled.")
         // A timeout-abort and a genuine network error both land here; both are
         // transient (withRetry retries them), but label the timeout distinctly.
         throw controller.signal.aborted
@@ -154,6 +156,7 @@ export class OpenAICompatProvider implements LLMProvider {
       try {
         data = req.onText ? await readChatStream(res, req.onText) : (await res.json()) as ChatCompletionResponse
       } catch (e) {
+        if (req.signal?.aborted) throw new LLMError("AI request cancelled.")
         // Only remap the timeout-abort case; a genuine malformed-body error
         // keeps its original shape/behavior (unchanged from before this guard).
         if (controller.signal.aborted) throw new LLMTransientError(`request timed out after ${this.timeoutMs}ms`)
@@ -296,51 +299,6 @@ async function readChatStream(res: Response, onText: (text: string) => void): Pr
   }
   if (!finished || !done) throw new LLMTransientError("Provider stream interrupted before completion")
   return result
-}
-
-// Validation-constraint keywords that some backends' structured-output
-// implementations reject as "extra inputs" (live-verified 2026-07-13 against
-// GMI Cloud's Anthropic passthrough: minItems/maxItems and minimum/maximum on
-// the wire schema → 400 "output_config.format: Extra inputs are not permitted").
-// Stripping them is safe: the harness re-validates every structured result
-// client-side with the full zod schema (with retry-on-invalid), so these
-// constraints are still enforced — just not by the provider.
-const UNSUPPORTED_CONSTRAINT_KEYWORDS = [
-  "minItems", "maxItems", "minLength", "maxLength",
-  "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
-  "multipleOf", "pattern", "minProperties", "maxProperties", "format",
-] as const
-
-// Keys whose value is a map of NAMES → subschemas. Keyword filtering must not
-// apply to the names themselves (a property legitimately named "pattern" or
-// "maxLength" is data, not a constraint keyword) — only to schema nodes.
-const NAME_MAP_KEYS = ["properties", "$defs", "definitions", "patternProperties"] as const
-
-// Prepares a zod-emitted JSON schema for the wire: drops the "$schema"
-// meta-keyword and recursively removes validation-constraint keywords the
-// backends don't accept (see above). Pure — never mutates the input.
-function sanitizeSchemaNode(node: unknown): unknown {
-  if (Array.isArray(node)) return node.map(sanitizeSchemaNode)
-  if (node === null || typeof node !== "object") return node
-  const out: Record<string, unknown> = {}
-  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
-    if (key === "$schema") continue
-    if ((UNSUPPORTED_CONSTRAINT_KEYWORDS as readonly string[]).includes(key)) continue
-    if ((NAME_MAP_KEYS as readonly string[]).includes(key) && value !== null && typeof value === "object" && !Array.isArray(value)) {
-      const map: Record<string, unknown> = {}
-      for (const [name, subschema] of Object.entries(value as Record<string, unknown>)) {
-        map[name] = sanitizeSchemaNode(subschema)
-      }
-      out[key] = map
-      continue
-    }
-    out[key] = sanitizeSchemaNode(value)
-  }
-  return out
-}
-
-function stripSchemaKeyword(schema: Record<string, unknown>): Record<string, unknown> {
-  return sanitizeSchemaNode(schema) as Record<string, unknown>
 }
 
 export const openAIProvider = (key: string, fetchFn?: typeof fetch) =>

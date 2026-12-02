@@ -888,3 +888,55 @@ describe("dedupeAuthorFiles (F8 — author page dedup)", () => {
     expect(dedupeAuthorFiles(files, [])).toEqual(files)
   })
 })
+
+describe("ingestSkill existing-page preservation (C4)", () => {
+  it("supplies bounded existing page bodies for pagesToUpdate so generation merges rather than overwriting blind", async () => {
+    const storage = new MemoryVaultStorage()
+    await seedVault(storage)
+    await storage.write(
+      "wiki/concepts/transformer-architecture.md",
+      composePage({
+        path: "wiki/concepts/transformer-architecture.md",
+        frontmatter: {
+          type: "concept",
+          title: "Transformer Architecture",
+          created: "2026-06-01",
+          updated: "2026-06-01",
+          tags: ["transformers"],
+          related: [],
+          sources: ["doi:10.1/vaswani"],
+        },
+        body: "# Transformer Architecture\n\nExisting user synthesis: quadratic self-attention limits sequence length.\n\n## My Notes\n\nKeep track of memory bandwidth bottlenecks.\n",
+      }),
+    )
+
+    const analysisWithUpdate: AnalysisResult = {
+      ...SAMPLE_ANALYSIS,
+      recommendations: {
+        ...SAMPLE_ANALYSIS.recommendations,
+        pagesToUpdate: [
+          { pageId: "transformer-architecture", rationale: "Add sparse attention efficiency findings" },
+        ],
+      },
+    }
+    const provider = new MockProvider([llmResult(analysisWithUpdate), llmResult(sampleGeneration())])
+    const run = await runSkill({
+      skill: ingestSkill,
+      input: { storage, paper: PAPER, today: TODAY },
+      storage,
+      settings: settingsWithKeys(),
+      providerOverride: { strong: provider },
+      now: NOW,
+    })
+
+    expect(run.status).toBe("ok")
+    expect(provider.calls).toHaveLength(2)
+    const generationSystem = provider.calls[1].req.messages[0].content
+    const generationUser = provider.calls[1].req.messages[1].content
+    expect(generationSystem).toContain("Existing Pages to Update")
+    expect(generationSystem).toContain("preserving existing synthesis")
+    expect(generationUser).toContain('<<<WIKI-DATA section="existing-pages-to-update">>>')
+    expect(generationUser).toContain("wiki/concepts/transformer-architecture.md")
+    expect(generationUser).toContain("Keep track of memory bandwidth bottlenecks.")
+  })
+})

@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useMemo, useRef } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import Graph from "graphology"
 import Sigma from "sigma"
 import type { NodeDisplayData, EdgeDisplayData } from "sigma/types"
@@ -14,6 +14,8 @@ import {
   FALLBACK_COMMUNITY_PALETTE,
   communityColorVarName,
   communityColor,
+  isNodeDimmed,
+  activeGraphFocus,
 } from "./graph-style"
 
 // sigma and graphology-layout-forceatlas2 both touch WebGL/canvas at import
@@ -51,17 +53,19 @@ interface VizTokens {
   categoryPalette: string[]
   dimNode: string
   highlight: string
+  labelColor: string
   defaultEdge: string
   dimEdge: string
 }
 
 // Fallbacks for non-browser/test contexts only — the live palette always
-// comes from globals.css's --viz-cat-1..8 / --color-border-warm /
-// --color-espresso, read fresh at mount and on theme change.
+// comes from globals.css's --viz-cat-1..8 / --border / --text-primary,
+// read fresh at mount and on theme change.
 const FALLBACK_TOKENS: VizTokens = {
   categoryPalette: FALLBACK_COMMUNITY_PALETTE,
   dimNode: "#e8d3c0", // border-warm, light theme
   highlight: "#2b180a", // espresso, light theme
+  labelColor: "#2b180a", // --text-primary, light theme
   defaultEdge: "rgba(43, 24, 10, 0.15)", // espresso @ 15%
   dimEdge: "#e8d3c0",
 }
@@ -94,13 +98,14 @@ function resolveVizTokens(): VizTokens {
   const categoryPalette = Array.from({ length: VIZ_CAT_COUNT }, (_, i) =>
     readCssVar(communityColorVarName(i), FALLBACK_COMMUNITY_PALETTE[i]),
   )
-  const dimNode = readCssVar("--color-border-warm", FALLBACK_TOKENS.dimNode)
-  const highlight = readCssVar("--color-espresso", FALLBACK_TOKENS.highlight)
+  const dimNode = readCssVar("--border", readCssVar("--color-border-warm", FALLBACK_TOKENS.dimNode))
+  const textPrimary = readCssVar("--text-primary", readCssVar("--color-espresso", FALLBACK_TOKENS.labelColor))
   return {
     categoryPalette,
     dimNode,
-    highlight,
-    defaultEdge: hexToRgba(highlight, 0.15),
+    highlight: textPrimary,
+    labelColor: textPrimary,
+    defaultEdge: hexToRgba(textPrimary, 0.15),
     dimEdge: dimNode,
   }
 }
@@ -144,6 +149,8 @@ export default function GraphView({ graph, selectedId = null, onSelectNode }: Gr
   const selectedIdRef = useRef<string | null>(selectedId)
   const onSelectNodeRef = useRef(onSelectNode)
   const tokensRef = useRef<VizTokens>(FALLBACK_TOKENS)
+  const [renderError, setRenderError] = useState<{ graph: KnowledgeGraph; message: string } | null>(null)
+  const activeRenderError = renderError?.graph === graph ? renderError.message : null
 
   // Kept in sync so the reducers (captured once per Sigma instance) and the
   // click handler always read the latest values without rebuilding the graph.
@@ -165,6 +172,7 @@ export default function GraphView({ graph, selectedId = null, onSelectNode }: Gr
     const observer = new MutationObserver((mutations) => {
       if (!mutations.some((m) => m.type === "attributes" && m.attributeName === "data-theme")) return
       tokensRef.current = resolveVizTokens()
+      sigmaRef.current?.setSetting("labelColor", { color: tokensRef.current.labelColor })
       sigmaRef.current?.refresh()
     })
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] })
@@ -178,6 +186,9 @@ export default function GraphView({ graph, selectedId = null, onSelectNode }: Gr
     // "Nothing to visualize yet" card before mounting GraphView at all.
     if (!container) return
 
+    // Clear stale hover from a previous graph instance so filtering out a
+    // hovered node never carries an invalid node id into the next reducer pass.
+    hoveredNodeRef.current = null
     tokensRef.current = resolveVizTokens()
     const tokens = tokensRef.current
 
@@ -242,49 +253,65 @@ export default function GraphView({ graph, selectedId = null, onSelectNode }: Gr
       })
     }
 
-    const sigmaInstance = new Sigma(g, container, {
-      labelRenderedSizeThreshold: labelThresholdForRatio(INITIAL_CAMERA_RATIO),
-      nodeReducer: (node, data): Partial<NodeDisplayData> => {
-        const tok = tokensRef.current
-        const baseColor = communityColor((data.community as number) ?? 0, tok.categoryPalette)
-        const hovered = hoveredNodeRef.current
-        const selected = selectedIdRef.current
-        const isSelected = selected === node
-        // Hover, when active, is the governing focus lens; selection takes
-        // over only once hover clears. The selected node itself is always
-        // exempt from fading regardless of which lens is active.
-        const focus = hovered ?? selected
-        const dimmed = !isSelected && focus !== null && focus !== node && !g.areNeighbors(focus, node)
+    let cancelled = false
+    let sigmaInstance: Sigma
+    try {
+      sigmaInstance = new Sigma(g, container, {
+        labelRenderedSizeThreshold: labelThresholdForRatio(INITIAL_CAMERA_RATIO),
+        labelColor: { color: tokens.labelColor },
+        nodeReducer: (node, data): Partial<NodeDisplayData> => {
+          const tok = tokensRef.current
+          const baseColor = communityColor((data.community as number) ?? 0, tok.categoryPalette)
+          const hovered = hoveredNodeRef.current
+          const selected = selectedIdRef.current
+          const isSelected = selected === node
+          // Hover, when active, is the governing focus lens; selection takes
+          // over only once hover clears. Guard against focus ids filtered out
+          // of `g` so `areNeighbors` never throws NotFoundGraphError.
+          const dimmed = isNodeDimmed(
+            node,
+            hovered,
+            selected,
+            (id) => g.hasNode(id),
+            (a, b) => g.areNeighbors(a, b),
+          )
 
-        const result: Partial<NodeDisplayData> = {
-          ...data,
-          color: dimmed ? tok.dimNode : baseColor,
-          label: dimmed ? null : data.label,
-        }
-        if (isSelected) {
-          result.highlighted = true
-          result.forceLabel = true
-          result.size = (data.size as number) * SELECTED_SIZE_BOOST
-          result.zIndex = 2
-        } else if (hovered === node) {
-          result.forceLabel = true
-          result.zIndex = 2
-        } else if (dimmed) {
-          result.zIndex = 0
-        }
-        return result
-      },
-      edgeReducer: (edge, data): Partial<EdgeDisplayData> => {
-        const tok = tokensRef.current
-        const [source, target] = g.extremities(edge)
-        const hovered = hoveredNodeRef.current
-        const selected = selectedIdRef.current
-        const focus = hovered ?? selected
-        if (!focus) return { ...data, color: tok.defaultEdge }
-        if (source === focus || target === focus) return { ...data, color: tok.highlight, zIndex: 1 }
-        return { ...data, color: tok.dimEdge }
-      },
-    })
+          const result: Partial<NodeDisplayData> = {
+            ...data,
+            color: dimmed ? tok.dimNode : baseColor,
+            label: dimmed ? null : data.label,
+          }
+          if (isSelected) {
+            result.highlighted = true
+            result.forceLabel = true
+            result.size = (data.size as number) * SELECTED_SIZE_BOOST
+            result.zIndex = 2
+          } else if (hovered === node) {
+            result.forceLabel = true
+            result.zIndex = 2
+          } else if (dimmed) {
+            result.zIndex = 0
+          }
+          return result
+        },
+        edgeReducer: (edge, data): Partial<EdgeDisplayData> => {
+          const tok = tokensRef.current
+          const [source, target] = g.extremities(edge)
+          const focus = activeGraphFocus(hoveredNodeRef.current, selectedIdRef.current, (id) => g.hasNode(id))
+          if (!focus) return { ...data, color: tok.defaultEdge }
+          if (source === focus || target === focus) return { ...data, color: tok.highlight, zIndex: 1 }
+          return { ...data, color: tok.dimEdge }
+        },
+      })
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Could not initialize the WebGL graph renderer."
+      queueMicrotask(() => {
+        if (!cancelled) setRenderError({ graph, message })
+      })
+      return () => {
+        cancelled = true
+      }
+    }
 
     sigmaInstance.on("enterNode", ({ node }) => {
       hoveredNodeRef.current = node
@@ -319,6 +346,8 @@ export default function GraphView({ graph, selectedId = null, onSelectNode }: Gr
     resizeObserver.observe(container)
 
     return () => {
+      cancelled = true
+      hoveredNodeRef.current = null
       resizeObserver.disconnect()
       sigmaInstance.kill()
       sigmaRef.current = null
@@ -337,12 +366,26 @@ export default function GraphView({ graph, selectedId = null, onSelectNode }: Gr
       <div className="flex items-center justify-end mb-3">
         <p className="text-[12px] text-muted-text tracking-body flex-shrink-0">{stats}</p>
       </div>
-      <div
-        ref={containerRef}
-        data-viz-canvas
-        className="flex-1 border border-border-warm rounded-card bg-light-surface"
-        style={{ minHeight: 320, width: "100%" }}
-      />
+      {activeRenderError ? (
+        <div
+          role="alert"
+          data-viz-canvas
+          className="flex flex-1 flex-col items-center justify-center border border-border-warm rounded-card bg-light-surface p-6 text-center"
+          style={{ minHeight: 320 }}
+        >
+          <p className="font-heading text-[16px] text-espresso">Graph view is unavailable in this browser</p>
+          <p className="mt-2 max-w-md text-[13px] text-muted-text tracking-body">
+            WebGL could not initialize ({activeRenderError}). You can still explore Timeline, Citations, and Authors above.
+          </p>
+        </div>
+      ) : (
+        <div
+          ref={containerRef}
+          data-viz-canvas
+          className="flex-1 border border-border-warm rounded-card bg-light-surface"
+          style={{ minHeight: 320, width: "100%" }}
+        />
+      )}
       <p className="mt-2 text-[12px] text-muted-text tracking-body">
         Hover a node to see its neighborhood; click to select it.
       </p>

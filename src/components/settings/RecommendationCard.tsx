@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { RecommendationControls } from "@/components/feed/RecommendationControls"
 import { DEFAULT_RECOMMENDATION_PREFERENCES, type RecommendationPreferences } from "@/lib/recommendation/contract"
 import { loadUserProfile, updateUserProfileRemote } from "@/lib/usermodel/profile-client"
@@ -22,17 +22,27 @@ export function RecommendationCard() {
   const [message, setMessage] = useState<string | null>(null)
   const [memories, setMemories] = useState<FeedbackEntry[]>([])
   const [memoryError, setMemoryError] = useState<string | null>(null)
-  async function reload() {
+  const loadSeqRef = useRef(0)
+  const reload = useCallback(async () => {
+    const seq = ++loadSeqRef.current
     setLoading(true)
     try {
       const next = await loadUserProfile()
+      if (loadSeqRef.current !== seq) return
       setProfile(next)
       setDraft(next?.recommendations ?? DEFAULT_RECOMMENDATION_PREFERENCES)
       setMessage(next ? null : "Complete your research profile before changing recommendations.")
-    } catch (error) { setMessage((error as Error).message) }
-    finally { setLoading(false) }
-  }
-  useEffect(() => { void reload() }, [])
+    } catch (error) {
+      if (loadSeqRef.current !== seq) return
+      setMessage((error as Error).message)
+    } finally {
+      if (loadSeqRef.current === seq) setLoading(false)
+    }
+  }, [])
+  useEffect(() => {
+    void reload()
+    return () => { loadSeqRef.current += 1 }
+  }, [reload])
   useEffect(() => {
     let active = true
     void loadRecommendationFeedback().then((result) => {

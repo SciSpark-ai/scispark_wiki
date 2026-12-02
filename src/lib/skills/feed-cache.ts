@@ -7,6 +7,27 @@ import { feedExclusionReason } from "../papers/eligibility"
 export type { FeedResult, FeedItem } from "./feed"
 export const FEED_CACHE_PATH = ".scispark/feed/latest.json"
 
+/** Valid project slug for per-track feed caches (ASCII lowercase + CJK slugs produced by slugifyTitle, max 80 chars, no traversal). */
+const FEED_PROJECT_ID_RE = /^[a-z0-9\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af](?:[a-z0-9\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af-]{0,79})$/
+
+export function isValidFeedProjectId(projectId: string): boolean {
+  return FEED_PROJECT_ID_RE.test(projectId)
+}
+
+/**
+ * Resolves the vault-relative cache path for either the global feed
+ * (`projectId` absent/null -> `.scispark/feed/latest.json`) or a dedicated
+ * project research track (`.scispark/feed/projects/<projectId>.json`).
+ * Strictly validates `projectId` to prevent path traversal.
+ */
+export function feedCachePath(projectId?: string | null): string {
+  if (projectId === undefined || projectId === null) return FEED_CACHE_PATH
+  if (!isValidFeedProjectId(projectId)) {
+    throw new Error(`Invalid project feed id: ${projectId}`)
+  }
+  return `.scispark/feed/projects/${projectId}.json`
+}
+
 const StrategyQueriesSchema = z
   .array(
     z.object({
@@ -58,9 +79,18 @@ const PaperAuthorCacheSchema = z.object({
   openalexId: z.string().optional(),
 })
 
+const PaperSourceQualityCacheSchema = z.object({
+  isCore: z.boolean().optional(),
+  twoYrMeanCitedness: z.number().optional(),
+  hIndex: z.number().optional(),
+  isInDoaj: z.boolean().optional(),
+  sourceType: z.string().optional(),
+})
+
 const PaperRecordCacheSchema = z.object({
   publicationTypes: z.array(z.string()).optional(),
   isRetracted: z.boolean().optional(),
+  sourceQuality: PaperSourceQualityCacheSchema.optional(),
   ids: PaperIdsCacheSchema,
   title: z.string(),
   abstract: z.string().optional(),
@@ -93,6 +123,8 @@ const FeedResultCacheSchema = z.object({
   billingMode: z.literal("subscription").optional(),
   engine: z.enum(["codex", "claude-code"]).optional(),
   recommendation: RecommendationRunSchema.optional(),
+  projectId: z.string().optional(),
+  projectTitle: z.string().optional(),
   generatedAt: z.string(),
   items: z.array(FeedItemCacheSchema),
   costUsd: z.number().nullable(),
@@ -105,8 +137,8 @@ const FeedResultCacheSchema = z.object({
  * JSON, or content that fails `FeedResultCacheSchema` validation all resolve to `null` rather
  * than throwing — callers treat "no usable cache" uniformly regardless of cause.
  */
-export async function loadFeed(storage: VaultStorage): Promise<FeedResult | null> {
-  const raw = await storage.read(FEED_CACHE_PATH)
+export async function loadFeed(storage: VaultStorage, projectId?: string | null): Promise<FeedResult | null> {
+  const raw = await storage.read(feedCachePath(projectId))
   if (raw === null) return null
 
   let parsedJson: unknown

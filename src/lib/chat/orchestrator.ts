@@ -1,3 +1,11 @@
+import type { WorkflowContext } from "../workflows/context"
+import { currentRunAttemptScope } from "../workflows/attempt-scope"
+import { ToolInputBindingError } from "../extensions/import-contract"
+import { resolveToolIntent, intentOperationId, deriveWriteIntent, bindToolRunInput } from "../extensions/intent"
+import { ToolRefSchema, type ToolRef } from "../extensions/contracts"
+import { startRun } from "../workflows/coordinator"
+import { listToolLibrary } from "../extensions/library"
+import { exactRef } from "../extensions/dependencies"
 import type { VaultStorage } from "../vault/storage"
 import type { LLMProvider, Tier } from "../llm/types"
 import type { LLMSettings } from "../llm/settings"
@@ -63,6 +71,9 @@ export interface AskChatInput {
   sources?: SourceId[]
   operationId?: string
   selection?: ChatSelection
+  explicitTool?: ToolRef
+  /** Bypass automatic tool intent routing when the user explicitly chooses Discuss. */
+  skipToolRouting?: boolean
 }
 
 export interface AskChatResult {
@@ -73,6 +84,8 @@ export interface AskChatResult {
 }
 
 export interface AskChatOpts {
+  /** Authenticated host context; never parsed from browser JSON. */
+  workflowContext?: WorkflowContext
   input: AskChatInput
   settings?: LLMSettings
   providerOverride?: Partial<Record<Tier, LLMProvider>>
@@ -92,7 +105,7 @@ export function parseAskChatInput(value: unknown): AskChatInput {
     throw new Error("chat input must be an object")
   }
   const record = value as Record<string, unknown>
-  const allowed = new Set(["sessionId", "question", "readSourcesOnly", "projectId", "paperSlug", "mode", "sources", "operationId", "selection"])
+  const allowed = new Set(["sessionId", "question", "readSourcesOnly", "projectId", "paperSlug", "mode", "sources", "operationId", "selection", "explicitTool", "skipToolRouting"])
   if (Object.keys(record).some((key) => !allowed.has(key))) {
     throw new Error("chat input contains unsupported fields")
   }
@@ -122,9 +135,12 @@ export function parseAskChatInput(value: unknown): AskChatInput {
   ) {
     throw new Error("projectId must be a non-empty string")
   }
+  if (record.explicitTool !== undefined && (record.readSourcesOnly === true || record.selection !== undefined)) throw new Error("Choose a tool or a saved-paper discussion scope")
+  if (record.skipToolRouting !== undefined && typeof record.skipToolRouting !== "boolean") throw new Error("skipToolRouting must be a boolean")
   const selection = record.selection === undefined ? undefined : ChatSelectionSchema.parse(record.selection)
   if (selection && record.mode === "search") throw new Error("Selected passages require paper chat")
   return {
+    ...(record.explicitTool !== undefined ? { explicitTool: ToolRefSchema.parse(record.explicitTool) } : {}),
     ...(selection ? { selection } : {}),
     sessionId: record.sessionId,
     question: record.question,
@@ -134,6 +150,7 @@ export function parseAskChatInput(value: unknown): AskChatInput {
     ...(record.mode ? { mode: record.mode } : {}),
     ...(record.sources ? { sources: record.sources as SourceId[] } : {}),
     ...(record.operationId ? { operationId: record.operationId as string } : {}),
+    ...(record.skipToolRouting === true ? { skipToolRouting: true } : {}),
   }
 }
 
@@ -168,6 +185,8 @@ export function parseAskChatInput(value: unknown): AskChatInput {
  */
 export async function askChat(storage: VaultStorage, opts: AskChatOpts): Promise<AskChatResult> {
   const input = parseAskChatInput(opts.input)
+  if (input.sessionId === null && input.operationId) input.sessionId = `chat_${intentOperationId("new", input.operationId)}`
+  if (input.explicitTool && !opts.workflowContext && !currentRunAttemptScope()) throw new Error("Open a local profile to use tools")
   const validatedOpts: AskChatOpts = { ...opts, input }
   // A client normally disables its own composer while a turn is running, but
   // the same vault/session can still be open in two tabs. Serialize the whole
@@ -217,15 +236,22 @@ async function askChatTurn(storage: VaultStorage, opts: AskChatOpts): Promise<As
   const now = opts.now ?? (() => new Date())
   const { input } = opts
   const { session, project } = await loadOrCreateSession(storage, input, now)
+  const nativeScope = currentRunAttemptScope()
+  const internalToolResult = !!nativeScope && session.messages.some(m => m.blocks?.some(b => b.type === "tool-run" && b.runId === nativeScope.runId))
   if (input.selection && !session.paperContext) throw new ChatScopeError("Select a passage from a paper to ask about it")
-  const requestSignature = JSON.stringify({ ...(input.selection ? { selection: input.selection } : {}), mode: input.mode ?? "chat", readSourcesOnly: input.readSourcesOnly, sources: input.sources ? [...new Set(input.sources)].sort() : null })
+  const requestSignature = JSON.stringify({ ...(input.selection ? { selection: input.selection } : {}), ...(input.explicitTool ? { explicitTool: input.explicitTool } : {}), ...(input.skipToolRouting ? { skipToolRouting: true } : {}), mode: input.mode ?? "chat", readSourcesOnly: input.readSourcesOnly, sources: input.sources ? [...new Set(input.sources)].sort() : null })
   if (input.operationId && session.messages.some((m) => m.operationId === input.operationId)) {
     const question = session.messages.find((m) => m.operationId === input.operationId && m.role === "user")
-    if (question?.content !== input.question) throw new Error("This operation already belongs to a different question")
-    if (question.requestSignature && question.requestSignature !== requestSignature) throw new Error("This operation already belongs to different search options")
+    if (question?.content !== input.question && !(internalToolResult && !question)) throw new Error("This operation already belongs to a different question")
+    if (question?.requestSignature && question.requestSignature !== requestSignature) throw new Error("This operation already belongs to different search options")
     const previous = session.messages.find((m) => m.operationId === input.operationId && m.role === "assistant")
-    if (!previous) throw new Error("This turn was interrupted. Your question is in History; send a new message to retry.")
-    return { sessionId: session.id, message: previous, paperSource: sourceInfo(session) }
+    if (previous) return { sessionId: session.id, message: previous, paperSource: sourceInfo(session) }
+    if (!opts.workflowContext || currentRunAttemptScope()) throw new Error("This turn was interrupted. Your question is in History; send a new message to retry.")
+    const resumed = await routeToolQuestion(opts, session)
+    if (!resumed) throw new Error("This turn was interrupted. Your question is in History; send a new message to retry.")
+    resumed.operationId = input.operationId
+    session.messages.push(resumed); await saveSession(storage, session)
+    return { sessionId: session.id, message: resumed, paperSource: sourceInfo(session) }
   }
 
   // The history the skills see: prior turns only (the current question travels
@@ -239,20 +265,21 @@ async function askChatTurn(storage: VaultStorage, opts: AskChatOpts): Promise<As
   // toward refusing a question it could otherwise answer. Dropping before the
   // slice also means a failed turn doesn't evict a real one from the window.
   const history = session.messages
-    .filter((m) => m.error === undefined)
+    .filter((m) => m.error === undefined && !m.systemNotice)
     .slice(-MAX_HISTORY_TURNS)
     .map((m) => ({ role: m.role, content: m.selection ? `Selected passage: ${m.selection.text}\n${m.content}` : m.content }))
 
-  session.messages.push({ role: "user", content: input.question, ...(input.selection ? { selection: input.selection } : {}), ...(input.operationId ? { operationId: input.operationId, requestSignature } : {}) })
+  if (!internalToolResult) session.messages.push({ role: "user", content: input.question, ...(input.selection ? { selection: input.selection } : {}), ...(input.operationId ? { operationId: input.operationId, requestSignature } : {}) })
   session.updatedAt = now().toISOString()
   // Persisted BEFORE any LLM call: everything below can fail, and when it does
   // the user must still find their question in the transcript.
   await saveSession(storage, session)
   opts.onSession?.(session.id)
 
-  const message = input.mode === "search"
+  const routed = await routeToolQuestion(opts, session)
+  const message = routed ?? (input.mode === "search"
     ? await searchQuestion(storage, opts, session, project)
-    : await answerQuestion(storage, opts, history, project, session)
+    : await answerQuestion(storage, opts, history, project, session))
   if (input.operationId) message.operationId = input.operationId
 
   session.messages.push(message)
@@ -261,6 +288,37 @@ async function askChatTurn(storage: VaultStorage, opts: AskChatOpts): Promise<As
 
   if (input.selection && session.paperContext) await logEvent(storage, { type: "reading_ask", paperKey: paperKey(session.paperContext.paper) })
   return { sessionId: session.id, message, paperSource: sourceInfo(session) }
+}
+
+async function routeToolQuestion(opts: AskChatOpts, session: ChatSession): Promise<ChatMessage | null> {
+  const ctx = opts.workflowContext, input = opts.input
+  // Internal native Find Papers inherits the actual host scope. No client flag
+  // can obtain tool authorization; `skipToolRouting` only opts into plain chat.
+  if (!ctx || currentRunAttemptScope() || input.selection || input.readSourcesOnly || (input.skipToolRouting && !input.explicitTool)) return null
+  const previousRun = session.messages.slice(0, -1).toReversed().flatMap(m => m.blocks ?? []).find(b => b.type === "tool-run")
+  // Only a standalone continuation reuses the old run. A newly selected tool
+  // or a request such as "continue with a literature review" needs fresh routing.
+  const followup = !input.explicitTool && /^(?:please\s+)?(?:continue|resume|retry|keep going|carry on)(?:\s+(?:it|(?:this|that|the)\s+(?:run|review|search|task)))?[.!?\s]*$/i.test(input.question.trim())
+  const operationId = input.operationId ?? `turn_${session.messages.length}`
+  const intentInput = { question: input.question, operationId, sessionId: session.id, contextRefs: session.paperContext ? [`wiki/papers/${session.paperContext.slug}`] : session.projectId ? [`project:${session.projectId}`] : [],
+    ...(input.explicitTool ? { explicitTool: input.explicitTool } : {}), ...(input.sources ? { sources: input.sources } : {}),
+    ...(followup && previousRun?.type === "tool-run" ? { existingRunId: previousRun.runId } : {}),
+    conversation: session.messages.slice(0, -1).slice(-6).map(m => `${m.role}: ${m.content}`).join("\n").slice(0,16000),
+    ...(session.paperContext ? { paperContext: session.paperContext.paper.title } : {}),
+  }
+  const resolution = await resolveToolIntent(ctx, intentInput)
+  if (resolution.kind === "chat") return null
+  if (resolution.kind === "clarify") return { role: "assistant", content: resolution.question, systemNotice: true, noticeKind: "tool-clarify" }
+  if (resolution.kind === "add-tool") return { role: "assistant", content: resolution.message, systemNotice: true, noticeKind: "tool-unavailable" }
+  if (resolution.kind === "choose") return { role: "assistant", content: "", blocks: [{ type: "tool-choice", choice: resolution.choice }] }
+  if (resolution.existingRunId) return { role: "assistant", content: "Your existing run is retained. Open it to continue its saved work.", blocks: [{ type: "tool-run", runId: resolution.existingRunId, tool: resolution.tool }] }
+  const available = (await listToolLibrary(ctx)).tools.some(t => t.enabled && t.readiness.status === "ready" && exactRef(t.ref) === exactRef(resolution.tool))
+  if (!available) return { role: "assistant", content: "This tool changed. Open Tools to enable its current version or finish setup.", systemNotice: true, noticeKind: "tool-unavailable" }
+  let declaredInput
+  try { declaredInput = await bindToolRunInput(ctx, intentInput, resolution.tool) }
+  catch (error) { if (error instanceof ToolInputBindingError) return { role: "assistant", content: error.message, systemNotice: true, noticeKind: "tool-unavailable" }; throw error }
+  const run = await startRun(ctx, { operationId: intentOperationId(session.id, operationId), tool: resolution.tool, input: declaredInput, sessionId: session.id, contextRefs: intentInput.contextRefs, writeIntent: deriveWriteIntent(input.question) })
+  return { role: "assistant", content: "Your research run is saved.", blocks: [{ type: "tool-run", runId: run.id, tool: run.tool }] }
 }
 
 function sourceInfo(session: ChatSession): PaperTextInfo | undefined {
@@ -440,25 +498,14 @@ async function answerQuestion(
   const reviewAnswer = await answerFromReview(storage, opts, history, project, session)
   if (reviewAnswer) return reviewAnswer
 
-  // A follow-up can read saved online results without fetching them again.
-  // Read-sources-only retains its existing, narrower knowledge-base semantics.
-  const searchBlock = input.readSourcesOnly ? undefined : session?.messages.toReversed().flatMap((m) => m.blocks ?? []).find((b) => b.type === "paper-results")
-  if (searchBlock?.type === "paper-results") {
-    const items = searchBlock.result.items
-    const selected: typeof items = []
-    let context = ""
-    for (const item of items) {
-      const block = `[search-paper-${selected.length + 1}] ${item.paper.title}\nAbstract (not full text): ${(item.paper.abstract ?? "Not available").slice(0, 6000)}\n\n`
-      if (context.length + block.length > MAX_CONTEXT_CHARS_TOTAL) break
-      selected.push(item); context += block
-    }
-    opts.onProgress?.("answering")
-    const run = await runSkill({ skill: chatAnswerSkill, storage, settings: opts.settings, providerOverride: opts.providerOverride, now: opts.now, onText: opts.onText,
-      input: { question: input.question, context, history, readSourcesOnly: true, projectInstructions: project?.instructions } })
-    if (run.status !== "ok" || !run.output) return { role: "assistant", content: "I couldn't answer from the saved paper results. Your question is saved.", error: run.error ?? "Answer unavailable" }
-    const cited = new Set(run.output.citedPageIds)
-    const papers = selected.filter((_, i) => cited.has(`search-paper-${i + 1}`)).map((item) => item.paper)
-    return { role: "assistant", content: run.output.answer, blocks: [{ type: "paper-citations", papers }] }
+  // A follow-up can fuse saved online search results WITH the user's knowledge
+  // base without fetching search results again. Read-sources-only retains its
+  // narrower, strictly saved-papers-only knowledge-base semantics.
+  const searchBlock = input.readSourcesOnly
+    ? undefined
+    : session?.messages.toReversed().flatMap((m) => m.blocks ?? []).find((b) => b.type === "paper-results")
+  if (searchBlock?.type === "paper-results" && searchBlock.result.items.length > 0) {
+    return answerFromSearchAndKnowledgeBase(storage, opts, history, searchBlock.result.items, project)
   }
 
   // The page itself is the default evidence, including papers not saved to the
@@ -570,6 +617,159 @@ async function answerQuestion(
   }
 }
 
+type SearchResultItem = Extract<NonNullable<ChatMessage["blocks"]>[number], { type: "paper-results" }>["result"]["items"][number]
+
+function renderSearchItems(items: SearchResultItem[], maxChars: number): { context: string; selected: SearchResultItem[] } {
+  const selected: SearchResultItem[] = []
+  let context = ""
+  for (const item of items) {
+    const block = `[search-paper-${selected.length + 1}] ${item.paper.title}\nAbstract (not full text): ${(item.paper.abstract ?? "Not available").slice(0, 6000)}\n\n`
+    if (context.length + block.length > maxChars) break
+    selected.push(item)
+    context += block
+  }
+  return { context: context.trimEnd(), selected }
+}
+
+/**
+ * Dual-source follow-up answering: combines persisted Find papers abstracts
+ * (`<<<SEARCH-RESULTS>>>`) with matching Knowledge Base pages (`<<<KNOWLEDGE-BASE>>>`)
+ * under a shared context budget, validating citations cleanly against both sets
+ * and degrading gracefully to search-only if KB loading fails.
+ */
+async function answerFromSearchAndKnowledgeBase(
+  storage: VaultStorage,
+  opts: AskChatOpts,
+  history: Array<{ role: "user" | "assistant"; content: string }>,
+  items: SearchResultItem[],
+  project?: ProjectDetail,
+): Promise<ChatMessage> {
+  const { input } = opts
+  const emptyBundle: Bundle = { pages: new Map(), links: [], errors: [] }
+
+  let kbError: string | null = null
+  let kbCandidates: WikiPage[] = []
+  try {
+    const kbBundle = await loadBundle(storage)
+    if (kbBundle.pages.size === 0 && kbBundle.errors.length > 0) {
+      kbError = kbBundle.errors.map((e) => `${e.path}: ${e.message}`).join("; ")
+    } else {
+      kbCandidates = candidatePages(kbBundle, false, project?.id)
+    }
+  } catch (err) {
+    kbError = err instanceof Error ? err.message : String(err)
+  }
+
+  let selectionFallback = false
+  let skippedPageIds: string[] = []
+  let truncatedPageIds: string[] = []
+  let kbContext = ""
+  let kbIncludedBundle: Bundle = emptyBundle
+  let searchRendered = renderSearchItems(items, MAX_CONTEXT_CHARS_TOTAL)
+
+  if (kbCandidates.length > 0) {
+    const candidateBundle: Bundle = {
+      pages: new Map(kbCandidates.map((page) => [page.id, page])),
+      links: [],
+      errors: [],
+    }
+    try {
+      opts.onProgress?.("selecting")
+      const selected = await selectPages(storage, opts, candidateBundle, history)
+      selectionFallback = selected.selectionFallback
+      if (selected.pageIds.length > 0) {
+        const halfBudget = Math.floor(MAX_CONTEXT_CHARS_TOTAL / 2)
+        if (searchRendered.context.length <= halfBudget) {
+          const kbBudget = Math.max(0, MAX_CONTEXT_CHARS_TOTAL - searchRendered.context.length)
+          const assembled = await assembleContext(storage, candidateBundle, selected.pageIds, kbBudget)
+          kbContext = assembled.context
+          kbIncludedBundle = assembled.includedBundle
+          skippedPageIds = assembled.skippedPageIds
+          truncatedPageIds = assembled.truncatedPageIds
+        } else {
+          const assembled = await assembleContext(storage, candidateBundle, selected.pageIds, halfBudget)
+          kbContext = assembled.context
+          kbIncludedBundle = assembled.includedBundle
+          skippedPageIds = assembled.skippedPageIds
+          truncatedPageIds = assembled.truncatedPageIds
+          const searchBudget = Math.max(halfBudget, MAX_CONTEXT_CHARS_TOTAL - kbContext.length)
+          searchRendered = renderSearchItems(items, searchBudget)
+        }
+      } else {
+        kbContext = "(no pages in the knowledge base matched this question)"
+      }
+    } catch (err) {
+      kbError = err instanceof Error ? err.message : String(err)
+    }
+  }
+
+  opts.onProgress?.("answering")
+  const companionName = await resolveCompanionName(storage)
+  const run = await runSkill({
+    skill: chatAnswerSkill,
+    storage,
+    settings: opts.settings,
+    providerOverride: opts.providerOverride,
+    now: opts.now,
+    onText: opts.onText,
+    input: {
+      question: input.question,
+      context: kbContext,
+      searchContext: searchRendered.context,
+      history,
+      readSourcesOnly: false,
+      ...(project?.instructions.trim() ? { projectInstructions: project.instructions } : {}),
+      ...(companionName !== undefined ? { companionName } : {}),
+    },
+  })
+
+  const base: ChatMessage = {
+    role: "assistant",
+    content: "",
+    citedPageIds: [],
+    readSourcesOnly: false,
+    ...(selectionFallback ? { selectionFallback: true } : {}),
+    ...(skippedPageIds.length > 0 ? { skippedPageIds } : {}),
+    ...(truncatedPageIds.length > 0 ? { truncatedPageIds } : {}),
+  }
+
+  if (run.status !== "ok" || !run.output) {
+    return {
+      ...base,
+      content: "I couldn't answer from the saved paper results. Your question is saved.",
+      error: run.error ?? "Answer unavailable",
+    }
+  }
+
+  const searchPaperById = new Map(
+    searchRendered.selected.map((item, i) => [`search-paper-${i + 1}`, item.paper]),
+  )
+  const citedSearchIds = new Set<string>()
+  const citedSearchPapers: SearchResultItem["paper"][] = []
+  const rawKbCandidates: string[] = []
+  for (const raw of run.output.citedPageIds) {
+    const normalized = raw.trim().replace(/^\[+|\]+$/g, "")
+    const matchedPaper = searchPaperById.get(normalized)
+    if (matchedPaper) {
+      if (!citedSearchIds.has(normalized)) {
+        citedSearchIds.add(normalized)
+        citedSearchPapers.push(matchedPaper)
+      }
+    } else {
+      rawKbCandidates.push(raw)
+    }
+  }
+  const citedKbPageIds = resolveIds(rawKbCandidates, kbIncludedBundle)
+
+  return {
+    ...base,
+    content: run.output.answer,
+    citedPageIds: citedKbPageIds,
+    ...(citedSearchPapers.length > 0 ? { blocks: [{ type: "paper-citations", papers: citedSearchPapers }] } : {}),
+    ...(kbError ? { error: `Could not read your knowledge base (${kbError}); answered from search results only.` } : {}),
+  }
+}
+
 /** Read-Sources-Only narrows the candidate pool to `paper` pages — the switch
  * changes the candidate set, not the pipeline (SP5 §1). */
 function candidatePages(
@@ -672,6 +872,7 @@ async function assembleContext(
   storage: VaultStorage,
   candidateBundle: Bundle,
   pageIds: string[],
+  maxTotalChars: number = MAX_CONTEXT_CHARS_TOTAL,
 ): Promise<AssembledContext> {
   const blocks: string[] = []
   const included = new Map<string, WikiPage>()
@@ -693,7 +894,7 @@ async function assembleContext(
       const separator = blocks.length === 0 ? "" : "\n\n---\n\n"
       const rendered = renderContextBlock(fresh)
       const perPage = rendered.slice(0, MAX_CONTEXT_CHARS_PER_PAGE)
-      const remaining = Math.max(0, MAX_CONTEXT_CHARS_TOTAL - usedChars - separator.length)
+      const remaining = Math.max(0, maxTotalChars - usedChars - separator.length)
       const block = perPage.slice(0, remaining)
       if (rendered.length > block.length && !truncatedPageIds.includes(id)) {
         truncatedPageIds.push(id)
@@ -773,14 +974,15 @@ function noCandidatesMessage(
     }
   }
 
+  const noticeKind: "empty-kb" | "empty-project" = project ? "empty-project" : "empty-kb"
   const content = project
     ? readSourcesOnly
       ? `“${project.title}” has no paper members yet, so there are no project sources to read from.`
       : `“${project.title}” has no members yet, so there is no project context to answer from.`
     : readSourcesOnly
-    ? "You have no saved papers yet, so there are no sources for me to read from. Search for papers on /papers and save one — then ask me again."
-    : "Your knowledge base is empty, so there is nothing for me to answer from yet. Search for papers on /papers and save one — then ask me again."
-  return { role: "assistant", content, citedPageIds: [], readSourcesOnly }
+    ? "You have no saved papers yet, so there are no saved paper sources to read from. Use Find papers below to search right here, or save papers from the Home Feed — then ask me again."
+    : "Your knowledge base is empty, so there is nothing saved for me to answer from yet. Use Find papers below to search right here, or save papers from the Home Feed — then ask me again."
+  return { role: "assistant", content, citedPageIds: [], readSourcesOnly, systemNotice: true, noticeKind }
 }
 
 /** The user's companion name for the answer's tone wrap; undefined (persona default) on any failure. */

@@ -95,4 +95,21 @@ describe("CitationFlowView selection", () => {
     expect(host.querySelector("[data-viz-canvas]")).toBeTruthy()
     unmount(root, host)
   })
+
+  it("deselects on background SVG click and uses semantic tokens with contrasting selection ring", () => {
+    const onSelect = vi.fn()
+    const { host, root } = renderFlow({ selectedId: "wiki/papers/p1", onSelect })
+    const svg = host.querySelector("svg")!
+    expect(svg.innerHTML).not.toContain("#2b180a")
+    expect(svg.innerHTML).not.toContain("rgba(43")
+    const selectedCircle = host.querySelector('circle[data-selected="true"]')!
+    expect(selectedCircle.getAttribute("fill")).toBe("var(--accent)")
+    expect(selectedCircle.getAttribute("stroke")).toBe("var(--text-primary)")
+
+    act(() => {
+      svg.dispatchEvent(new MouseEvent("click", { bubbles: true }))
+    })
+    expect(onSelect).toHaveBeenCalledWith(null)
+    unmount(root, host)
+  })
 })

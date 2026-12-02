@@ -193,7 +193,7 @@ export function PaperActions({
             >
               {ingestState.undone ? "Undone" : ingestState.undoing ? "Undoing…" : "Undo"}
             </Button>
-            {ingestState.undoError && <span className="text-[12px] text-red-700">{ingestState.undoError}</span>}
+            {ingestState.undoError && <span role="alert" className="text-[12px] text-accent-ink">{ingestState.undoError}</span>}
           </div>
         </div>
       )}

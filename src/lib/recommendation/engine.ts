@@ -2,6 +2,7 @@ import { mergeRecords, paperKey, PaperSourceError, type PaperRecord } from "../p
 import { feedExclusionReason } from "../papers/eligibility"
 import type { FeedPreferenceMemory } from "../usermodel/feed-memory"
 import { FEEDBACK_LIMIT, preferenceEffects } from "./preference-effects"
+import { deriveVenueSignal, isCampusOrStudentBulletin, isDissertationOrThesis } from "./venue-quality"
 import type { SearchFn, FeedStrategy } from "../skills/feed"
 import {
   AssessmentSchema, VenueSignalSchema, RECOMMENDATION_VERSION,
@@ -12,9 +13,38 @@ import {
 
 export const WEIGHTS = { relevance: 70, recency: 20, venue: 10 } as const
 const DAY = 86_400_000
-const fold = (text: string) => text.toLowerCase().replace(/\s+/g, " ").trim()
+const DEFAULT_RETRIEVAL_TIMEOUT_MS = 12_000
+const MIN_QUALITY_DATED_CANDIDATES = 15
+
+/**
+ * Normalizes case, whitespace (including NBSP/Unicode spaces), and typographic
+ * punctuation (curly quotes/apostrophes/primes, en/em/minus dashes) so grounded
+ * evidence verification never drops valid scientific quotes over punctuation variants.
+ */
+export const fold = (text: string) =>
+  text
+    .replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+    .replace(/[\u2010-\u2015\u2212]/g, "-")
+    .replace(/[\u00AD\u200B]/g, "")
+    .replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim()
 const round = (value: number) => Math.round(value * 10) / 10
 const clamp = (value: number, limit: number) => Math.max(-limit, Math.min(limit, value))
+
+const PRE_RANK_STOP_WORDS = new Set([
+  "the", "and", "for", "with", "from", "that", "this", "study", "paper", "of",
+  "in", "on", "to", "an", "is", "are", "a", "by", "or", "as", "be", "we", "our",
+  "using", "based", "research", "analysis", "methods", "method", "approach",
+])
+
+function preRankTokens(text: string): Set<string> {
+  return new Set(
+    (fold(text).match(/[\p{L}\p{N}]{2,}/gu) ?? []).filter((word) => !PRE_RANK_STOP_WORDS.has(word)),
+  )
+}
 
 export interface RecommendationContext {
   text: string
@@ -143,6 +173,10 @@ export function scoreCandidate(
   }
   // Never persist rejected model matches as if they were applied preferences.
   if (assessment.memoryMatches) assessment.memoryMatches = memoryEffects.map(({ paperKey, facet, effect, match, candidateEvidence, memoryEvidence }) => ({ paperKey, facet, effect, match, candidateEvidence, memoryEvidence }))
+  if (assessment.whyMatch !== undefined) {
+    const trimmed = assessment.whyMatch.trim()
+    assessment.whyMatch = trimmed.length > 0 ? trimmed.slice(0, 260) : undefined
+  }
   const total = round(Math.max(0, Math.min(100, relevance * .7 + (recency ?? 0) * .2 + (venue?.score ?? 50) * .1 + feedbackAdjustment)))
   return { ...candidate, ranking: {
     version: RECOMMENDATION_VERSION, relevance, recency, venue, feedbackAdjustment, total, assessment,
@@ -191,13 +225,69 @@ export async function withDeadline<T>(task: Promise<T>, milliseconds: number, co
   } finally { clearTimeout(timer) }
 }
 
+/**
+ * Deterministic pre-ranking used before bounded local-CLI assessment (where each
+ * sequential subprocess carries cold-start latency). Combines best-topic lexical
+ * overlap (50%), derived venue standing (30%), recency (20%), and abstract presence.
+ */
+export function preRankCandidatesForAssessment(
+  candidates: Candidate[],
+  topics: string[],
+  now: Date,
+  limit: number,
+  venueSignals?: Record<string, VenueSignal>,
+): Candidate[] {
+  const normalizedTopics = topics
+    .map((topic) => ({ phrase: fold(topic), tokens: [...preRankTokens(topic)] }))
+    .filter((entry) => entry.phrase.length >= 2 && entry.tokens.length > 0)
+  const allTopicTokens = new Set(normalizedTopics.flatMap((entry) => entry.tokens))
+
+  const scored = candidates.map((candidate, originalIndex) => {
+    const text = fold(candidateText(candidate.paper))
+    const paperTokens = preRankTokens(text)
+
+    let bestTopicOverlap = 0
+    for (const topic of normalizedTopics) {
+      if (topic.phrase.length >= 4 && text.includes(topic.phrase)) {
+        bestTopicOverlap = 1
+        break
+      }
+      const hits = topic.tokens.filter((token) => paperTokens.has(token)).length
+      const ratio = hits / topic.tokens.length
+      if (ratio > bestTopicOverlap) bestTopicOverlap = ratio
+    }
+
+    let unionRatio = 0
+    if (allTopicTokens.size > 0) {
+      let unionHits = 0
+      for (const token of allTopicTokens) {
+        if (paperTokens.has(token)) unionHits++
+      }
+      unionRatio = Math.min(1, unionHits / Math.min(allTopicTokens.size, 8))
+    }
+
+    const lexicalScore = normalizedTopics.length > 0
+      ? Math.min(1, bestTopicOverlap * 0.85 + unionRatio * 0.15)
+      : 0.5
+    const venue = venueSignals?.[paperKey(candidate.paper)] ?? deriveVenueSignal(candidate.paper, now)
+    const venueScore = venue ? venue.score : 50
+    const recency = recencyScore(candidate.paper, now) ?? 25
+    const abstractBonus = (candidate.paper.abstract?.trim().length ?? 0) >= 40 ? 5 : 0
+    const score = lexicalScore * 50 + venueScore * 0.3 + recency * 0.2 + abstractBonus
+    return { candidate, score, originalIndex }
+  })
+
+  scored.sort((a, b) => b.score - a.score || a.originalIndex - b.originalIndex)
+  return scored.slice(0, limit).map((entry) => entry.candidate)
+}
+
 /** Reusable, storage-free retrieval stage. A source adapter must throw on failure,
  * and preserve the requested source; adapters that swallow errors lose diagnostics. */
 export async function retrieveRecommendationCandidates(
   strategy: FeedStrategy, search: SearchFn, excluded: Set<string>, now: Date,
-  opts: { cap?: number; timeoutMs?: number } = {},
+  opts: { cap?: number; timeoutMs?: number; fromDate?: string; skipOlderWidening?: boolean } = {},
 ): Promise<{ candidates: Candidate[]; retrieval: RecommendationRun["retrieval"]; olderFromDate: string | null }> {
-  const fromDate = new Date(now.getTime() - 14 * DAY).toISOString().slice(0, 10)
+  const fromDate = opts.fromDate ?? new Date(now.getTime() - 14 * DAY).toISOString().slice(0, 10)
   const toDate = now.toISOString().slice(0, 10)
   const retrieval: RecommendationRun["retrieval"] = []
   const run = async (from: string): Promise<Candidate[]> => {
@@ -206,7 +296,7 @@ export async function retrieveRecommendationCandidates(
       retrieval.push(trace)
       const controller = new AbortController()
       try {
-        const papers = await withDeadline(search(query.source, query.query, 25, { fromDate: from, sort: "relevance", signal: controller.signal }), opts.timeoutMs ?? 20_000, controller)
+        const papers = await withDeadline(search(query.source, query.query, 25, { fromDate: from, sort: "relevance", signal: controller.signal }), opts.timeoutMs ?? DEFAULT_RETRIEVAL_TIMEOUT_MS, controller)
         const eligible = papers.filter((paper) => {
           if (feedExclusionReason(paper)) return false
           const date = publicationDate(paper)
@@ -231,15 +321,26 @@ export async function retrieveRecommendationCandidates(
     }))
     return interleaveCandidates(groups, excluded)
   }
+  const isLowQualityOrDissertation = (paper: PaperRecord) =>
+    isDissertationOrThesis(paper) || isCampusOrStudentBulletin(paper.venue)
   let candidates = await run(fromDate)
   let olderFromDate: string | null = null
-  if (candidates.filter(({ paper }) => publicationDate(paper)).length < 10) {
+  const qualityDatedCount = candidates.filter(({ paper }) =>
+    Boolean(publicationDate(paper)) && !isLowQualityOrDissertation(paper),
+  ).length
+  if (!opts.skipOlderWidening && qualityDatedCount < MIN_QUALITY_DATED_CANDIDATES) {
     olderFromDate = new Date(now.getTime() - 90 * DAY).toISOString().slice(0, 10)
     candidates = interleaveCandidates([candidates, await run(olderFromDate)], excluded)
   }
-  // Keep actual recent work ahead of older/undated fallback before the bounded AI pass.
+  // Keep actual recent peer-reviewed/preprint work ahead of older, dissertation, and undated fallbacks.
   candidates.sort((a, b) => {
-    const bucket = (c: Candidate) => !publicationDate(c.paper) ? 2 : publicationDate(c.paper)! >= fromDate ? 0 : 1
+    const bucket = (c: Candidate) => {
+      const lowTier = isLowQualityOrDissertation(c.paper)
+      const date = publicationDate(c.paper)
+      if (!date) return lowTier ? 4 : 3
+      if (lowTier) return 2
+      return date >= fromDate ? 0 : 1
+    }
     return bucket(a) - bucket(b)
   })
   return { candidates: candidates.slice(0, opts.cap ?? 50), retrieval, olderFromDate }

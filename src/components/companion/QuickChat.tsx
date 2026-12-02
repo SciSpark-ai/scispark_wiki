@@ -111,23 +111,41 @@ export function QuickChat({ open, onClose, paperSlug, selectionRequest, onSelect
     return () => controller.abort()
   }, [open, reloadConversation, storageKey])
 
-  const send = useCallback(async (text: string, passage?: ChatSelection, operationId = crypto.randomUUID()) => {
+  const send = useCallback(async (text: string, passage?: ChatSelection, operationId = crypto.randomUUID(), fromComposer = false) => {
     if (!text.trim() || sending.current) return
     sending.current = true; setBusy(true); setError(null); setDraft(""); setStage(null); follow.current = true
     const id = sessionId.current ?? `chat_${crypto.randomUUID()}`
     sessionId.current = id; setSavedSession(id)
-    try { sessionStorage.setItem(storageKey, id); sessionStorage.setItem("scispark:active-chat", id) } catch {}
-    setMessages(previous => [...previous, { role: "user", content: text, ...(passage ? { selection: passage } : {}) }])
-    setQuestion(""); setSelection(undefined)
+    try {
+      sessionStorage.setItem(storageKey, id)
+      if (!paperSlug) sessionStorage.setItem("scispark:active-chat", id)
+    } catch {}
+    const optimisticMessage: ChatMessage = { role: "user", content: text, ...(passage ? { selection: passage } : {}) }
+    setMessages(previous => [...previous, optimisticMessage])
+    if (!fromComposer) {
+      setSelection(undefined)
+    }
     try {
       const result = await askChatRemote({ sessionId: id, operationId, question: text, mode: "chat", readSourcesOnly: false,
         ...(paperSlug ? { paperSlug } : {}), ...(passage ? { selection: passage } : {}) }, stage => { if (mounted.current) setStage(stage) }, undefined,
         text => { if (mounted.current) setDraft(text) })
       if (!mounted.current) return
+      if (fromComposer) {
+        setQuestion("")
+        setSelection(undefined)
+      }
       await reloadConversation(result.sessionId)
       setPaperSource(result.paperSource)
     } catch (e) {
-      if (mounted.current) setError(e instanceof Error ? e.message : String(e))
+      if (mounted.current) {
+        if (fromComposer) {
+          setMessages(previous => {
+            const idx = previous.lastIndexOf(optimisticMessage)
+            return idx === -1 ? previous : [...previous.slice(0, idx), ...previous.slice(idx + 1)]
+          })
+        }
+        setError(e instanceof Error ? e.message : String(e))
+      }
     } finally {
       sending.current = false
       if (mounted.current) { setBusy(false); setDraft("") }
@@ -142,11 +160,11 @@ export function QuickChat({ open, onClose, paperSlug, selectionRequest, onSelect
       // Keep a second selection as a draft; never silently start a queued call.
       setSelection(selectionRequest.selection); setQuestion("Explain this passage.")
     } else {
-      void send("Explain this passage.", selectionRequest.selection, selectionRequest.id)
+      void send("Explain this passage.", selectionRequest.selection, selectionRequest.id, false)
     }
   }, [open, ready, busy, selectionRequest, send, onSelectionHandled])
 
-  function submit() { if (ready && !busy) void send(question.trim(), selection) }
+  function submit() { if (ready && !busy) void send(question.trim(), selection, undefined, true) }
   async function save(index: number) {
     if (!savedSession || savingRef.current) return
     savingRef.current = true
@@ -161,7 +179,7 @@ export function QuickChat({ open, onClose, paperSlug, selectionRequest, onSelect
 
   return <div ref={panel} id="sparky-quick-chat" role="dialog" aria-label="Chat with Sparky" hidden={!open}
     onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); onClose() } }}
-    className={`${open ? "flex" : "hidden"} absolute bottom-full right-0 mb-3 h-[520px] max-h-[calc(100dvh-112px)] w-[400px] max-w-[calc(100vw-40px)] flex-col overflow-hidden rounded-[20px] border border-border-warm bg-page-bg shadow-xl`}>
+    className={`${open ? "flex" : "hidden"} absolute bottom-full right-0 mb-3 h-[520px] max-h-[calc(100dvh-144px)] lg:max-h-[calc(100dvh-112px)] w-[400px] max-w-[calc(100vw-40px)] flex-col overflow-hidden rounded-[20px] border border-border-warm bg-page-bg shadow-xl`}>
     <header className="flex shrink-0 items-center gap-3 border-b border-border-warm px-4 py-3">
       <SparkyBadge /><h2 className="min-w-0 flex-1 font-heading text-[22px] leading-tight text-espresso">Sparky</h2>
       {savedSession && <Link href={`/chat/${savedSession}`} onClick={onClose} aria-label="Open full conversation" title="Open full conversation" className="rounded-full p-2 text-muted-text hover:text-espresso"><Maximize2 size={16} aria-hidden="true" /></Link>}

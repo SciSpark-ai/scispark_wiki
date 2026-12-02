@@ -98,10 +98,38 @@ function compareByUpdatedDescThenIdAsc(a: { updated: string; id: string }, b: { 
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
 }
 
+function pageBelongsToProject(page: WikiPage, projectId: string): boolean {
+  const projects = page.frontmatter.projects
+  return (
+    Array.isArray(projects) &&
+    projects.every((value) => typeof value === "string") &&
+    projects.includes(projectId)
+  )
+}
+
+/**
+ * Returns a NEW Bundle containing only pages belonging to `projectId` (matching
+ * `frontmatter.projects`), links whose endpoints both survive, and errors passed
+ * through unchanged. Returns the input bundle by reference when `projectId` is
+ * null/undefined/blank so downstream `useMemo`s keep stable identity.
+ */
+export function filterBundleByProject(bundle: Bundle, projectId: string | null | undefined): Bundle {
+  const trimmed = typeof projectId === "string" ? projectId.trim() : ""
+  if (!trimmed) return bundle
+
+  const pages = new Map<string, WikiPage>()
+  for (const [id, page] of bundle.pages) {
+    if (pageBelongsToProject(page, trimmed)) pages.set(id, page)
+  }
+  const links = bundle.links.filter((link) => pages.has(link.from) && pages.has(link.to))
+  return { pages, links, errors: bundle.errors }
+}
+
 export function deriveWikiDashboard(
   bundle: Bundle,
-  opts?: { shelfLimit?: number; sectionLimit?: number; recentLimit?: number },
+  opts?: { shelfLimit?: number; sectionLimit?: number; recentLimit?: number; projectId?: string | null },
 ): WikiDashboard {
+  const scoped = filterBundleByProject(bundle, opts?.projectId)
   const shelfLimit = opts?.shelfLimit ?? 12
   const sectionLimit = opts?.sectionLimit ?? 6
   const recentLimit = opts?.recentLimit ?? 10
@@ -114,7 +142,7 @@ export function deriveWikiDashboard(
   let ideasCount = 0
   let notesCount = 0
 
-  for (const page of bundle.pages.values()) {
+  for (const page of scoped.pages.values()) {
     const type = page.frontmatter.type
     const updated = page.frontmatter.updated
     const title = page.frontmatter.title

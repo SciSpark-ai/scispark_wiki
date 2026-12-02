@@ -70,6 +70,8 @@ export const AssessmentSchema = z.object({
   excluded: z.boolean(),
   // Optional only for old caches/providers; absent is reported as unchecked.
   memoryMatches: z.array(MemoryMatchSchema).max(3).optional(),
+  /** Optional single concise factual sentence connecting the paper's contribution to the user's interest. */
+  whyMatch: z.string().max(260).optional(),
 }).strict()
 export type Assessment = z.infer<typeof AssessmentSchema>
 export const AssessmentsSchema = z.object({ assessments: z.array(AssessmentSchema).max(20) })

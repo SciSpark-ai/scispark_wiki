@@ -1,13 +1,16 @@
 "use client"
 
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react"
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link"
 import { useParams, useRouter } from "next/navigation"
 import {
+  BookOpen,
   ChevronLeft,
   FileText,
   FolderOpen,
+  Home,
   MessageSquare,
+  Network,
   Pencil,
   Plus,
   Settings,
@@ -28,12 +31,14 @@ import {
 } from "@/lib/projects/client"
 import type { ProjectDeletePreview, ProjectDetail, ProjectNote } from "@/lib/projects/types"
 import type { MutationWarning } from "@/lib/vault/mutations"
-import { wikiHref } from "@/lib/wiki/href"
+import { displayTitle } from "@/lib/papers/title"
+import { slugOf } from "@/lib/wiki/href"
 import { askChatRemote, type ChatStage } from "@/lib/chat/client"
 import { Composer } from "@/components/chat/Composer"
 import { SourcesToggle } from "@/components/chat/SourcesToggle"
 import { StreamingReply } from "@/components/chat/StreamingReply"
 import { LlmErrorMessage } from "@/components/papers/LlmErrorMessage"
+import { useModalFocus } from "@/components/ui/useModalFocus"
 
 type Tab = "papers" | "notes" | "chats"
 type LoadState =
@@ -70,6 +75,7 @@ export default function ProjectDetailPage() {
   const [projectDraft, setProjectDraft] = useState({ title: "", description: "", instructions: "", overview: "" })
   const [noteDraft, setNoteDraft] = useState<NoteDraft | null>(null)
   const [saving, setSaving] = useState(false)
+  const [deleteOpen, setDeleteOpen] = useState(false)
   const [deletePreview, setDeletePreview] = useState<ProjectDeletePreview | null>(null)
   const [deleteError, setDeleteError] = useState<string | null>(null)
   const [deleteLoading, setDeleteLoading] = useState(false)
@@ -79,6 +85,11 @@ export default function ProjectDetailPage() {
   const [chatStage, setChatStage] = useState<ChatStage | null>(null)
   const [chatDraft, setChatDraft] = useState("")
   const [chatError, setChatError] = useState<string | null>(null)
+
+  const projectModalRef = useRef<HTMLFormElement>(null)
+  const noteModalRef = useRef<HTMLFormElement>(null)
+  const deleteModalRef = useRef<HTMLDivElement>(null)
+  const deleteSeqRef = useRef(0)
 
   const reload = useCallback(async () => {
     if (!id) {
@@ -179,11 +190,30 @@ export default function ProjectDetailPage() {
     }
   }
 
-  function cancelNote() {
+  const cancelNote = useCallback(() => {
     if (noteDirty && !window.confirm("Discard your unsaved note changes?")) return
     setNoteDraft(null)
     setConflict(null)
-  }
+  }, [noteDirty])
+
+  const cancelNoteRef = useRef(cancelNote)
+  useEffect(() => {
+    cancelNoteRef.current = cancelNote
+  }, [cancelNote])
+
+  const closeProjectEditor = useCallback(() => setProjectEditor(false), [])
+  const closeNoteModal = useCallback(() => cancelNoteRef.current(), [])
+  const closeDeleteModal = useCallback(() => {
+    deleteSeqRef.current += 1
+    setDeleteOpen(false)
+    setDeletePreview(null)
+    setDeleteError(null)
+    setDeleteLoading(false)
+  }, [])
+
+  useModalFocus(projectModalRef, projectEditor, closeProjectEditor)
+  useModalFocus(noteModalRef, noteDraft !== null, closeNoteModal)
+  useModalFocus(deleteModalRef, deleteOpen, closeDeleteModal)
 
   async function removeNote(note: ProjectNote) {
     if (!window.confirm(`Delete “${note.title}”? You can recover it later from History.`)) return
@@ -203,14 +233,20 @@ export default function ProjectDetailPage() {
   }
 
   async function beginDelete() {
+    const seq = ++deleteSeqRef.current
+    setDeleteOpen(true)
     setDeleteLoading(true)
+    setDeletePreview(null)
     setDeleteError(null)
     try {
-      setDeletePreview(await previewDeleteProjectRemote(id))
+      const preview = await previewDeleteProjectRemote(id)
+      if (seq !== deleteSeqRef.current) return
+      setDeletePreview(preview)
     } catch (error) {
+      if (seq !== deleteSeqRef.current) return
       setDeleteError(error instanceof Error ? error.message : String(error))
     } finally {
-      setDeleteLoading(false)
+      if (seq === deleteSeqRef.current) setDeleteLoading(false)
     }
   }
 
@@ -277,6 +313,7 @@ export default function ProjectDetailPage() {
   }
 
   const { project, notes } = load
+  const encodedProjectId = encodeURIComponent(project.id)
   const tabs = [
     { id: "papers" as const, label: "Papers", icon: FileText, count: paperMembers.length },
     { id: "notes" as const, label: "Notes", icon: StickyNote, count: notes.length },
@@ -295,7 +332,25 @@ export default function ProjectDetailPage() {
             <p className="mt-1.5 text-[12px] text-muted-text/70">Stable ID: {project.id} · {project.counts.members} members</p>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Link
+            href={`/?project=${encodedProjectId}`}
+            className="flex items-center gap-1.5 rounded-pill border border-border-warm bg-light-surface px-3 py-1.5 text-[13px] text-accent-ink hover:bg-card-surface"
+          >
+            <Home size={14} />Track feed
+          </Link>
+          <Link
+            href={`/viz?project=${encodedProjectId}`}
+            className="flex items-center gap-1.5 rounded-pill border border-border-warm bg-light-surface px-3 py-1.5 text-[13px] text-espresso hover:bg-card-surface"
+          >
+            <Network size={14} />View in Graph
+          </Link>
+          <Link
+            href={`/wiki?project=${encodedProjectId}`}
+            className="flex items-center gap-1.5 rounded-pill border border-border-warm bg-light-surface px-3 py-1.5 text-[13px] text-espresso hover:bg-card-surface"
+          >
+            <BookOpen size={14} />View in Wiki
+          </Link>
           <button
             type="button"
             onClick={() => {
@@ -318,7 +373,7 @@ export default function ProjectDetailPage() {
       {project.overview.trim() && <p className="mt-5 whitespace-pre-wrap text-[14px] leading-relaxed text-espresso">{project.overview}</p>}
 
       {warnings.length > 0 && <div className="mt-4 rounded-card border border-border-warm bg-card-surface p-3 text-[13px] text-espresso">The vault change succeeded, with a derived-data warning: {warnings.map((warning) => warning.message).join(" ")}</div>}
-      {conflict && <div role="alert" className="mt-4 rounded-card border border-border-warm bg-light-surface p-3 text-[13px] text-red-700">{conflict} <button type="button" onClick={() => void reload()} className="ml-2 text-accent-ink">Reload</button></div>}
+      {conflict && <div role="alert" className="mt-4 rounded-card border border-border-warm bg-light-surface p-3 text-[13px] text-accent-ink">{conflict} <button type="button" onClick={() => void reload()} className="ml-2 text-accent-ink underline">Reload</button></div>}
 
       <div className="mt-6 flex items-center gap-1 border-b border-border-warm/30">
         {tabs.map((tab) => {
@@ -337,7 +392,7 @@ export default function ProjectDetailPage() {
         {activeTab === "papers" && (paperMembers.length === 0 ? (
           <div className="rounded-card border border-dashed border-border-warm px-6 py-10 text-center"><p className="text-[14px] text-espresso">No papers in this project</p><p className="mt-1 text-[12px] text-muted-text">Open a saved paper and use its project membership control.</p></div>
         ) : (
-          <div className="space-y-2">{paperMembers.map((member) => <Link key={member.id} href={wikiHref(member.id)} className="flex items-center justify-between rounded-card border border-border-warm bg-light-surface px-4 py-3 hover:border-orange/40"><span className="text-[14px] text-espresso">{member.title}</span><span className="text-[11px] uppercase tracking-wide text-muted-text">{member.type}</span></Link>)}</div>
+          <div className="space-y-2">{paperMembers.map((member) => <Link key={member.id} href={`/paper/${slugOf(member.id)}`} className="flex items-center justify-between rounded-card border border-border-warm bg-light-surface px-4 py-3 hover:border-orange/40"><span className="text-[14px] text-espresso">{displayTitle(member.title)}</span><span className="text-[11px] uppercase tracking-wide text-muted-text">{member.type}</span></Link>)}</div>
         ))}
         {activeTab === "notes" && (notes.length === 0 ? (
           <div className="rounded-card border border-dashed border-border-warm px-6 py-10 text-center"><p className="text-[14px] text-espresso">No project notes yet</p><p className="mt-1 text-[12px] text-muted-text">Create a note; it will be stored as a routed wiki page.</p></div>
@@ -387,37 +442,75 @@ export default function ProjectDetailPage() {
       </div>
 
       {projectEditor && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-espresso/30 p-4 backdrop-blur-sm">
-          <form onSubmit={saveProject} className="w-full max-w-2xl rounded-[18px] border border-border-warm bg-page-bg shadow-xl">
-            <div className="flex items-center justify-between border-b border-border-warm/30 px-6 py-4"><h2 className="font-heading text-[20px] text-espresso">Edit project</h2><button type="button" aria-label="Cancel project edit" onClick={() => setProjectEditor(false)} className="p-1.5 text-muted-text hover:text-espresso"><X size={17} /></button></div>
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-espresso/30 p-4 backdrop-blur-sm"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) closeProjectEditor()
+          }}
+        >
+          <form
+            ref={projectModalRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Edit project"
+            tabIndex={-1}
+            onSubmit={saveProject}
+            className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-[18px] border border-border-warm bg-page-bg shadow-xl"
+          >
+            <div className="flex items-center justify-between border-b border-border-warm/30 px-6 py-4"><h2 className="font-heading text-[20px] text-espresso">Edit project</h2><button type="button" aria-label="Cancel project edit" onClick={closeProjectEditor} className="p-1.5 text-muted-text hover:text-espresso"><X size={17} /></button></div>
             <div className="space-y-4 px-6 py-5">
               <label className="block text-[13px] font-medium text-espresso">Title<input required value={projectDraft.title} onChange={(event) => setProjectDraft((current) => ({ ...current, title: event.target.value }))} className="mt-1.5 w-full rounded-[9px] border border-border-warm bg-light-surface px-3 py-2.5 text-[14px] font-normal focus:outline-none" /></label>
               <label className="block text-[13px] font-medium text-espresso">Description<textarea value={projectDraft.description} onChange={(event) => setProjectDraft((current) => ({ ...current, description: event.target.value }))} rows={2} className="mt-1.5 w-full rounded-[9px] border border-border-warm bg-light-surface px-3 py-2.5 text-[14px] font-normal focus:outline-none" /></label>
               <label className="block text-[13px] font-medium text-espresso">AI instructions<textarea value={projectDraft.instructions} onChange={(event) => setProjectDraft((current) => ({ ...current, instructions: event.target.value }))} rows={3} className="mt-1.5 w-full rounded-[9px] border border-border-warm bg-light-surface px-3 py-2.5 text-[14px] font-normal focus:outline-none" /></label>
               <label className="block text-[13px] font-medium text-espresso">Overview<textarea value={projectDraft.overview} onChange={(event) => setProjectDraft((current) => ({ ...current, overview: event.target.value }))} rows={5} className="mt-1.5 w-full rounded-[9px] border border-border-warm bg-light-surface px-3 py-2.5 text-[14px] font-normal focus:outline-none" /></label>
-              {conflict && <p className="text-[13px] text-red-700">{conflict}</p>}
+              {conflict && <p role="alert" className="text-[13px] text-accent-ink">{conflict}</p>}
             </div>
-            <div className="flex justify-end gap-2 border-t border-border-warm/30 px-6 py-4"><button type="button" onClick={() => setProjectEditor(false)} className="rounded-pill border border-border-warm px-4 py-2 text-[13px] text-espresso">Cancel</button><button type="submit" disabled={saving} className="rounded-pill bg-orange px-4 py-2 text-[13px] font-medium text-on-accent disabled:opacity-50">{saving ? "Saving…" : "Save"}</button></div>
+            <div className="flex justify-end gap-2 border-t border-border-warm/30 px-6 py-4"><button type="button" onClick={closeProjectEditor} className="rounded-pill border border-border-warm px-4 py-2 text-[13px] text-espresso">Cancel</button><button type="submit" disabled={saving} className="rounded-pill bg-orange px-4 py-2 text-[13px] font-medium text-on-accent disabled:opacity-50">{saving ? "Saving…" : "Save"}</button></div>
           </form>
         </div>
       )}
 
       {noteDraft && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-espresso/30 p-4 backdrop-blur-sm">
-          <form onSubmit={saveNote} className="w-full max-w-2xl rounded-[18px] border border-border-warm bg-page-bg shadow-xl">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-espresso/30 p-4 backdrop-blur-sm"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) cancelNote()
+          }}
+        >
+          <form
+            ref={noteModalRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label={noteDraft.id ? "Edit note" : "New note"}
+            tabIndex={-1}
+            onSubmit={saveNote}
+            className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-[18px] border border-border-warm bg-page-bg shadow-xl"
+          >
             <div className="flex items-center justify-between border-b border-border-warm/30 px-6 py-4"><h2 className="font-heading text-[20px] text-espresso">{noteDraft.id ? "Edit note" : "New note"}</h2><button type="button" aria-label="Cancel note edit" onClick={cancelNote} className="p-1.5 text-muted-text hover:text-espresso"><X size={17} /></button></div>
-            <div className="space-y-4 px-6 py-5"><input autoFocus required placeholder="Note title" value={noteDraft.title} onChange={(event) => setNoteDraft((current) => current ? { ...current, title: event.target.value } : current)} className="w-full bg-transparent font-heading text-[22px] text-espresso placeholder:text-muted-text/50 focus:outline-none" /><textarea placeholder="Write your note…" value={noteDraft.content} onChange={(event) => setNoteDraft((current) => current ? { ...current, content: event.target.value } : current)} rows={10} className="w-full resize-y rounded-[9px] border border-border-warm bg-light-surface px-3 py-2.5 text-[14px] leading-relaxed text-espresso focus:outline-none" />{conflict && <p className="text-[13px] text-red-700">{conflict}</p>}</div>
+            <div className="space-y-4 px-6 py-5"><input autoFocus required placeholder="Note title" value={noteDraft.title} onChange={(event) => setNoteDraft((current) => current ? { ...current, title: event.target.value } : current)} className="w-full bg-transparent font-heading text-[22px] text-espresso placeholder:text-muted-text/50 focus:outline-none" /><textarea placeholder="Write your note…" value={noteDraft.content} onChange={(event) => setNoteDraft((current) => current ? { ...current, content: event.target.value } : current)} rows={10} className="w-full resize-y rounded-[9px] border border-border-warm bg-light-surface px-3 py-2.5 text-[14px] leading-relaxed text-espresso focus:outline-none" />{conflict && <p role="alert" className="text-[13px] text-accent-ink">{conflict}</p>}</div>
             <div className="flex items-center justify-between border-t border-border-warm/30 px-6 py-4"><span className="text-[12px] text-muted-text">Changes are written only when you choose Save.</span><div className="flex gap-2"><button type="button" onClick={cancelNote} className="rounded-pill border border-border-warm px-4 py-2 text-[13px] text-espresso">Cancel</button><button type="submit" disabled={saving} className="rounded-pill bg-orange px-4 py-2 text-[13px] font-medium text-on-accent disabled:opacity-50">{saving ? "Saving…" : "Save"}</button></div></div>
           </form>
         </div>
       )}
 
-      {(deleteLoading || deletePreview || deleteError) && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-espresso/30 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-xl rounded-[18px] border border-border-warm bg-page-bg shadow-xl">
-            <div className="flex items-center justify-between border-b border-border-warm/30 px-6 py-4"><h2 className="font-heading text-[20px] text-espresso">Delete project</h2><button type="button" aria-label="Close deletion preview" onClick={() => { setDeletePreview(null); setDeleteError(null) }} className="p-1.5 text-muted-text hover:text-espresso"><X size={17} /></button></div>
-            <div className="px-6 py-5">{deleteLoading && !deletePreview && <p className="text-[14px] text-muted-text">Building deletion preview…</p>}{deleteError && <p className="text-[13px] text-red-700">{deleteError}</p>}{deletePreview && <><p className="text-[14px] text-espresso">This removes the project and unlinks its stable ID from {Math.max(0, deletePreview.files.length - 1)} member page{deletePreview.files.length === 2 ? "" : "s"}. The single changeset can be recovered from History.</p><ul className="mt-3 max-h-56 space-y-1 overflow-y-auto text-[12px] text-muted-text">{deletePreview.files.map((file) => <li key={file.path}>{file.operation}: {file.path}</li>)}</ul></>}</div>
-            <div className="flex justify-end gap-2 border-t border-border-warm/30 px-6 py-4"><button type="button" onClick={() => { setDeletePreview(null); setDeleteError(null) }} className="rounded-pill border border-border-warm px-4 py-2 text-[13px] text-espresso">Cancel</button>{deletePreview && <button type="button" disabled={deleteLoading} onClick={() => void confirmDelete()} className="rounded-pill bg-orange px-4 py-2 text-[13px] font-medium text-on-accent disabled:opacity-50">{deleteLoading ? "Deleting…" : "Delete project"}</button>}</div>
+      {deleteOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-espresso/30 p-4 backdrop-blur-sm"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) closeDeleteModal()
+          }}
+        >
+          <div
+            ref={deleteModalRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Delete project"
+            tabIndex={-1}
+            className="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-[18px] border border-border-warm bg-page-bg shadow-xl"
+          >
+            <div className="flex items-center justify-between border-b border-border-warm/30 px-6 py-4"><h2 className="font-heading text-[20px] text-espresso">Delete project</h2><button type="button" aria-label="Close deletion preview" onClick={closeDeleteModal} className="p-1.5 text-muted-text hover:text-espresso"><X size={17} /></button></div>
+            <div className="px-6 py-5">{deleteLoading && !deletePreview && <p className="text-[14px] text-muted-text">Building deletion preview…</p>}{deleteError && <p role="alert" className="text-[13px] text-accent-ink">{deleteError}</p>}{deletePreview && <><p className="text-[14px] text-espresso">This removes the project and unlinks its stable ID from {Math.max(0, deletePreview.files.length - 1)} member page{deletePreview.files.length === 2 ? "" : "s"}. The single changeset can be recovered from History.</p><ul className="mt-3 max-h-56 space-y-1 overflow-y-auto text-[12px] text-muted-text">{deletePreview.files.map((file) => <li key={file.path}>{file.operation}: {file.path}</li>)}</ul></>}</div>
+            <div className="flex justify-end gap-2 border-t border-border-warm/30 px-6 py-4"><button type="button" onClick={closeDeleteModal} className="rounded-pill border border-border-warm px-4 py-2 text-[13px] text-espresso">Cancel</button>{deletePreview && <button type="button" disabled={deleteLoading} onClick={() => void confirmDelete()} className="rounded-pill bg-orange px-4 py-2 text-[13px] font-medium text-on-accent disabled:opacity-50">{deleteLoading ? "Deleting…" : "Delete project"}</button>}</div>
           </div>
         </div>
       )}

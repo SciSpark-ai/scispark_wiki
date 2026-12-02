@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest"
-import { mkdtempSync, rmSync, readdirSync } from "node:fs"
+import { mkdtempSync, rmSync, readdirSync, mkdirSync, writeFileSync, symlinkSync, utimesSync, existsSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { storageContractTests } from "../storage-contract"
@@ -54,6 +54,60 @@ describe("NodeFsVaultStorage", () => {
     }
     const files = listRecursive(dir)
     expect(files.every(f => !f.includes(".tmp"))).toBe(true)
+  })
+
+  it("list(prefix) scopes traversal to the target subtree, skips atomic .tmp files and symlinks", async () => {
+    const s = new NodeFsVaultStorage(dir)
+    await s.write("wiki/concepts/a.md", "# A")
+    await s.write("wiki/papers/p.md", "# P")
+    await s.write("assets/big.bin", "data")
+    // Atomic-write temp file left behind from a simulated crash
+    writeFileSync(join(dir, "wiki/concepts/a.md.12345.deadbeef.tmp"), "partial")
+    // Symlinked file & directory inside wiki/ and an escaping symlink
+    mkdirSync(join(dir, "secret"), { recursive: true })
+    writeFileSync(join(dir, "secret/key.txt"), "secret")
+    symlinkSync(join(dir, "secret"), join(dir, "wiki/linked-dir"))
+    symlinkSync(join(dir, "secret/key.txt"), join(dir, "wiki/linked-file.md"))
+
+    expect(await s.list("wiki/")).toEqual(["wiki/concepts/a.md", "wiki/papers/p.md"])
+    expect(await s.list("wiki/con")).toEqual(["wiki/concepts/a.md"])
+    expect(await s.list("wiki/linked-dir/")).toEqual([])
+    expect(await s.list("../outside")).toEqual([])
+    expect(await s.list("nonexistent/")).toEqual([])
+  })
+
+  it("exclusive() prunes dead-PID lockfiles instead of leaking them forever (H26)", async () => {
+    const s = new NodeFsVaultStorage(dir)
+    const deadPath = ".scispark/locks/prune-test/2147483647-dead.json"
+    await s.write(deadPath, JSON.stringify({ pid: 2147483647, choosing: false, ticket: 1 }))
+
+    const result = await s.exclusive("prune-test", async () => "acquired")
+    expect(result).toBe("acquired")
+    expect(existsSync(join(dir, deadPath))).toBe(false)
+  })
+
+  it("exclusive() recovers from stale live-PID lockfiles (recycled PID) via updatedAt or mtime (H26)", async () => {
+    const s = new NodeFsVaultStorage(dir)
+    const staleWithTimestamp = ".scispark/locks/stale-test/00001-recycled.json"
+    await s.write(
+      staleWithTimestamp,
+      JSON.stringify({ pid: process.pid, choosing: false, ticket: 1, updatedAt: Date.now() - 200_000 }),
+    )
+    const staleChoosing = ".scispark/locks/stale-test/00002-choosing.json"
+    await s.write(
+      staleChoosing,
+      JSON.stringify({ pid: process.pid, choosing: true, ticket: 0, updatedAt: Date.now() - 60_000 }),
+    )
+    const staleLegacy = ".scispark/locks/stale-test/00003-legacy.json"
+    await s.write(staleLegacy, JSON.stringify({ pid: process.pid, choosing: false, ticket: 1 }))
+    const oldTime = new Date(Date.now() - 200_000)
+    utimesSync(join(dir, staleLegacy), oldTime, oldTime)
+
+    const result = await s.exclusive("stale-test", async () => "recovered")
+    expect(result).toBe("recovered")
+    expect(existsSync(join(dir, staleWithTimestamp))).toBe(false)
+    expect(existsSync(join(dir, staleChoosing))).toBe(false)
+    expect(existsSync(join(dir, staleLegacy))).toBe(false)
   })
 })
 

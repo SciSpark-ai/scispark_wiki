@@ -4,11 +4,15 @@ import type { VaultStorage } from "../vault/storage"
 import type { PaperRecord } from "../papers/types"
 import type { DigestLike } from "../wiki/authoring"
 import { DEFAULT_ROUTING } from "../wiki/schema-routing"
-import { loadBundle } from "../vault/bundle"
+import { loadBundle, resolveLink } from "../vault/bundle"
 import type { SkillContext } from "./types"
 
 /** Cap on how much of the paper's full text goes into the analysis context (characters, not tokens). */
 const MAX_FULL_TEXT_EXCERPT_CHARS = 30_000
+/** Total character budget for existing wiki page bodies passed into ingest generation for updates. */
+export const MAX_EXISTING_PAGES_TOTAL_CHARS = 24_000
+/** Per-page character budget for existing wiki page bodies passed into ingest generation. */
+export const MAX_EXISTING_PAGE_CHARS = 6_000
 
 /**
  * Neutralizes fence-marker runs (`<<<`, `>>>`) that appear inside untrusted content
@@ -188,6 +192,53 @@ export async function indexSection(storage: VaultStorage): Promise<string> {
     .sort((a, b) => a.title.localeCompare(b.title) || a.slug.localeCompare(b.slug))
     .map(({ slug, title }) => `- [[${slug}]] — ${title}`)
     .join("\n")
+}
+
+/**
+ * Loads the current bodies of existing wiki pages recommended for update
+ * (`analysis.recommendations.pagesToUpdate`), bounded by per-page and total
+ * character budgets so generation can merge new findings while preserving
+ * existing synthesis, citations, and user notes. Returns `null` when no listed
+ * `pageId` resolves to an existing wiki page.
+ */
+export async function existingPagesToUpdateSection(
+  storage: VaultStorage,
+  pageIds: readonly string[],
+  opts: { maxTotalChars?: number; maxPerPageChars?: number } = {},
+): Promise<string | null> {
+  if (pageIds.length === 0) return null
+  const maxTotalChars = opts.maxTotalChars ?? MAX_EXISTING_PAGES_TOTAL_CHARS
+  const maxPerPageChars = opts.maxPerPageChars ?? MAX_EXISTING_PAGE_CHARS
+  const bundle = await loadBundle(storage)
+  const blocks: string[] = []
+  const seenIds = new Set<string>()
+  let remaining = maxTotalChars
+
+  for (const rawId of pageIds) {
+    const cleaned = rawId.trim().replace(/^\[\[|\]\]$/g, "").replace(/\.md$/i, "")
+    if (!cleaned) continue
+    const page = bundle.pages.get(cleaned) ?? resolveLink(bundle, cleaned)
+    if (!page || seenIds.has(page.id)) continue
+    seenIds.add(page.id)
+
+    const header = `### ${page.path} (type: ${page.frontmatter.type}, title: ${page.frontmatter.title})\n\n`
+    const maxBodyForPage = Math.min(maxPerPageChars, remaining - header.length)
+    if (maxBodyForPage <= 120) break
+
+    let body = page.body.trim()
+    if (body.length > maxBodyForPage) {
+      const notice = "\n\n[existing page body truncated to fit prompt budget — preserve existing structure and user notes]"
+      const cutLimit = Math.max(0, maxBodyForPage - notice.length)
+      body = truncateAtWhitespace(body, cutLimit) + notice
+    }
+
+    const block = `${header}${body}`
+    blocks.push(block)
+    remaining -= block.length + 7 // "\n\n---\n\n"
+    if (remaining <= 160) break
+  }
+
+  return blocks.length > 0 ? blocks.join("\n\n---\n\n") : null
 }
 
 export function paperSection(paper: PaperRecord): string {

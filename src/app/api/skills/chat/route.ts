@@ -1,3 +1,4 @@
+import { nativeSkillRoute, nativeContext } from "@/lib/server/native-workflow"
 import { ndjsonSkillRoute, getSkillTestOverrides } from "@/lib/server/skill-route"
 import { runSkillJob } from "@/lib/server/skill-jobs"
 import { loadSettings } from "@/lib/llm/settings"
@@ -28,7 +29,7 @@ import {
  * it. Only a failure that prevents producing a message at all (malformed body,
  * vault failure) becomes the terminal error line.
  */
-export const POST = ndjsonSkillRoute<unknown>(async (rawInput, vault, emit) => {
+const coreChat = ndjsonSkillRoute<unknown>(async (rawInput, vault, emit) => {
   const input = parseAskChatInput(rawInput)
   return runSkillJob(vault, `chat:${input.sessionId}`, async progress => {
     const settings = await loadSettings(vault)
@@ -36,6 +37,7 @@ export const POST = ndjsonSkillRoute<unknown>(async (rawInput, vault, emit) => {
 
     const result: AskChatResult = await askChat(vault, {
       input,
+      workflowContext: await nativeContext().catch(() => undefined),
       settings,
       providerOverride: overrides.providerOverride,
       paperTextDeps: overrides.fetchFn ? { fetchFn: overrides.fetchFn } : undefined,
@@ -46,3 +48,9 @@ export const POST = ndjsonSkillRoute<unknown>(async (rawInput, vault, emit) => {
     return result
   }, emit, { signature: JSON.stringify(input) })
 })
+
+export async function POST(request: Request) {
+  const raw = await request.clone().json().catch(() => null)
+  if (raw?.mode === "search" && raw?.explicitTool === undefined) return nativeSkillRoute("find-papers", "ndjson", value => ({ ...parseAskChatInput(value), transport: "chat" }))(request)
+  return coreChat(request)
+}

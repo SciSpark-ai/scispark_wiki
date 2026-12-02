@@ -8,6 +8,7 @@ import type { TopicGroupFn, TopWorksFn } from "../../papers/node-search"
 import { readRecentEvents } from "../../events/log"
 import {
   runTrendingBoard,
+  balanceBreakoutsByAnchor,
   loadBoard,
   isStale,
   anchorsMatchBoard,
@@ -773,6 +774,161 @@ describe("runTrendingBoard", () => {
     expect(breakoutRequest.topicId).toBeUndefined()
     expect(breakoutRequest.toDate).toBe(WINDOWS.recent.toDate)
     expect(breakoutRequest.fromDate < WINDOWS.recent.fromDate).toBe(true)
+    expect(breakoutRequest.limit).toBe(25)
+    expect(breakoutRequest.excludeAnomalousCitations).toBe(true)
+  })
+
+  it("breakouts filter out retracted, non-research types, and predating-year records before taking top 5", async () => {
+    const storage = new MemoryVaultStorage()
+    await seedAnchors(storage, [NEURO])
+    const corpus: FakeWork[] = [
+      { topicId: "T99", fieldId: NEURO.id, record: paper({ title: "Retracted study", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 5000, isRetracted: true }) },
+      { topicId: "T99", fieldId: NEURO.id, record: paper({ title: "Neuroscience handbook", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 4000, publicationTypes: ["book"] }) },
+      { topicId: "T99", fieldId: NEURO.id, record: paper({ title: "Benchmark dataset", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 3000, publicationTypes: ["dataset"] }) },
+      { topicId: "T99", fieldId: NEURO.id, record: paper({ title: "Misdated classic", date: WINDOWS.recent.fromDate, year: 2012, citationCount: 2000, publicationTypes: ["article"] }) },
+      { topicId: "T99", fieldId: NEURO.id, record: paper({ title: "Clean breakout paper", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 25, publicationTypes: ["article"] }) },
+    ]
+    const provider = new MockProvider([structured(BRIEFS_ONE)])
+    const board = await runTrendingBoard(
+      storage,
+      baseOpts({ topWorksFn: topWorksFnFor(corpus), providerOverride: { strong: provider } }),
+    )
+    expect(board.breakouts.map((b) => b.record.title)).toEqual(["Clean breakout paper"])
+  })
+
+  it("balances breakouts across multiple anchor disciplines so one mega-field cannot consume all 5 slots", async () => {
+    const storage = new MemoryVaultStorage()
+    await seedAnchors(storage, [CS, NEURO])
+    const spec: GroupSpec = {
+      "Computer Science": {
+        recent: [{ key: "CS1", label: "LLM Reasoning", count: 40 }],
+        prior: { CS1: 20 },
+      },
+      Neuroscience: {
+        recent: [{ key: "N1", label: "Auditory Decoding", count: 25 }],
+        prior: { N1: 10 },
+      },
+    }
+    const corpus: FakeWork[] = [
+      { fieldId: CS.id, record: paper({ title: "CS Mega 1", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 757 }) },
+      { fieldId: CS.id, record: paper({ title: "CS Mega 2", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 299 }) },
+      { fieldId: CS.id, record: paper({ title: "CS Mega 3", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 250 }) },
+      { fieldId: CS.id, record: paper({ title: "CS Mega 4", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 200 }) },
+      { fieldId: CS.id, record: paper({ title: "CS Mega 5", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 180 }) },
+      { fieldId: NEURO.id, record: paper({ title: "Neuro Breakout 1", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 45 }) },
+      { fieldId: NEURO.id, record: paper({ title: "Neuro Breakout 2", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 32 }) },
+      { fieldId: NEURO.id, record: paper({ title: "Neuro Breakout 3", date: WINDOWS.recent.fromDate, year: 2026, citationCount: 20 }) },
+    ]
+    const provider = new MockProvider([
+      structured({ topics: [{ key: "CS1", why: "cs" }], crossDisciplineNote: "n" }),
+      structured({ topics: [{ key: "N1", why: "neuro" }], crossDisciplineNote: null }),
+    ])
+    const board = await runTrendingBoard(
+      storage,
+      baseOpts({
+        topicGroupFn: topicGroupFnFor(spec),
+        countFn: countFnFor(spec, 1000, 1000),
+        topWorksFn: topWorksFnFor(corpus),
+        providerOverride: { strong: provider },
+      }),
+    )
+
+    expect(board.breakouts).toHaveLength(5)
+    const titles = board.breakouts.map((b) => b.record.title)
+    // Guaranteed Math.floor(5/2) = 2 Neuroscience slots + 3 highest CS slots, ordered by citations desc.
+    expect(titles).toEqual([
+      "CS Mega 1",
+      "CS Mega 2",
+      "CS Mega 3",
+      "Neuro Breakout 1",
+      "Neuro Breakout 2",
+    ])
+  })
+
+  it("balanceBreakoutsByAnchor handles 3 anchors, deduplication, and empty-anchor fallback cleanly", () => {
+    const shared = paper({ ids: { doi: "10.1/shared" }, title: "Shared Paper", citationCount: 500 })
+    const a1 = paper({ ids: { doi: "10.1/a1" }, title: "A1", citationCount: 400 })
+    const a2 = paper({ ids: { doi: "10.1/a2" }, title: "A2", citationCount: 300 })
+    const b1 = paper({ ids: { doi: "10.1/b1" }, title: "B1", citationCount: 80 })
+    const c1 = paper({ ids: { doi: "10.1/c1" }, title: "C1", citationCount: 20 })
+
+    // 3 anchors: each active anchor gets at least Math.floor(5/3)=1 unique paper, remaining filled by citations.
+    const threeWay = balanceBreakoutsByAnchor([[shared, a1, a2], [shared, b1], [c1]], 5)
+    expect(threeWay.map((p) => p.title)).toEqual(["Shared Paper", "A1", "A2", "B1", "C1"])
+
+    // If one anchor has 0 breakouts, the other anchor fills all available slots.
+    const oneEmpty = balanceBreakoutsByAnchor([[shared, a1, a2], []], 5)
+    expect(oneEmpty.map((p) => p.title)).toEqual(["Shared Paper", "A1", "A2"])
+  })
+
+  it("consults profile.md Research fields during auto-derivation when narrow Active topics have no catalog match (neuro-phd)", async () => {
+    const storage = new MemoryVaultStorage()
+    await storage.write(
+      "profile.md",
+      "# Profile\n\n## Research fields\n\ncomputational neuroscience, auditory neuroscience, 神经科学\n",
+    )
+    const csHijackFn: TopicGroupFn = async () => [
+      { key: CS.id, label: CS.label, count: 9000 },
+      { key: NEURO.id, label: NEURO.label, count: 500 },
+    ]
+    const provider = new MockProvider([structured(BRIEFS_ONE)])
+    const board = await runTrendingBoard(
+      storage,
+      baseOpts({
+        fields: [
+          { slug: "auditory-attention-decoding", label: "auditory attention decoding" },
+          { slug: "eeg-speech-tracking", label: "EEG speech tracking" },
+          { slug: "spiking-neural-networks", label: "spiking neural networks" },
+        ],
+        fieldGroupFn: csHijackFn,
+        providerOverride: { strong: provider },
+      }),
+    )
+
+    expect(board.anchors).toEqual([NEURO])
+    const saved = await loadTrendingSettings(storage)
+    expect(saved.anchors).toEqual([NEURO])
+  })
+
+  it("re-derives non-overridden anchors when the user's Profile interests change instead of staying locked on CS", async () => {
+    const storage = new MemoryVaultStorage()
+    // Initial run derives Computer Science for an ML interest and stores its fingerprint.
+    const provider = new MockProvider([
+      structured({ topics: [{ key: "T1", why: "w" }], crossDisciplineNote: "n" }),
+      structured(BRIEFS_ONE),
+    ])
+    const spec: GroupSpec = {
+      ...ONE_DISCIPLINE,
+      "Computer Science": ONE_DISCIPLINE.Neuroscience,
+    }
+    const first = await runTrendingBoard(
+      storage,
+      baseOpts({
+        fields: [{ slug: "compilers", label: "compilers" }],
+        fieldGroupFn: async () => [{ key: CS.id, label: CS.label, count: 500 }],
+        topicGroupFn: topicGroupFnFor(spec),
+        countFn: countFnFor(spec),
+        providerOverride: { strong: provider },
+      }),
+    )
+    expect(first.anchors).toEqual([CS])
+    expect((await loadTrendingSettings(storage)).derivedFromFingerprint).toBe("compilers")
+
+    // Later the user updates Profile interests to Neuroscience: anchors automatically re-derive.
+    const second = await runTrendingBoard(
+      storage,
+      baseOpts({
+        fields: [{ slug: "neuroscience", label: "Neuroscience" }],
+        fieldGroupFn: async () => [{ key: CS.id, label: CS.label, count: 9999 }],
+        topicGroupFn: topicGroupFnFor(spec),
+        countFn: countFnFor(spec),
+        providerOverride: { strong: provider },
+      }),
+    )
+    expect(second.anchors).toEqual([NEURO])
+    const stored = await loadTrendingSettings(storage)
+    expect(stored.anchors).toEqual([NEURO])
+    expect(stored.derivedFromFingerprint).toBe("neuroscience")
   })
 
   it("refuses an old custom scope instead of silently mapping it to a field", async () => {
@@ -1024,6 +1180,36 @@ describe("dataError — the deterministic layer fails honestly too", () => {
     expect(board.surveyError).toBeTruthy()
     expect(board.dataError).toBeUndefined()
     expect(board.topics.map((t) => t.key)).toEqual(["T1", "T2"]) // numbers unaffected
+  })
+
+  it("H12: does NOT overwrite an existing healthy cached board when every OpenAlex lookup fails", async () => {
+    const storage = new MemoryVaultStorage()
+    await seedAnchors(storage, [NEURO])
+    const provider = new MockProvider([structured(BRIEFS_ONE)])
+
+    // First run populates a healthy board on disk.
+    const healthy = await runTrendingBoard(storage, baseOpts({ providerOverride: { strong: provider } }))
+    expect(healthy.topics).toHaveLength(2)
+    expect(healthy.breakouts.length).toBeGreaterThan(0)
+
+    // Subsequent run hits a total OpenAlex outage (all topic grouping + breakout lookups fail).
+    const outage = await runTrendingBoard(
+      storage,
+      baseOpts({
+        topicGroupFn: async () => { throw new Error("openalex 503") },
+        topWorksFn: async () => { throw new Error("openalex 503") },
+        providerOverride: { strong: provider },
+      }),
+    )
+    expect(outage.topics).toEqual([])
+    expect(outage.breakouts).toEqual([])
+    expect(outage.dataError).toContain("openalex 503")
+
+    // The healthy cached board on disk must survive untouched.
+    const persisted = await loadBoard(storage)
+    expect(persisted?.topics.map((t) => t.key)).toEqual(["T1", "T2"])
+    expect(persisted?.breakouts.length).toBe(healthy.breakouts.length)
+    expect(persisted?.dataError).toBeUndefined()
   })
 })
 

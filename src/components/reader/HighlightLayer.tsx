@@ -5,6 +5,12 @@ import type { Highlight } from "@/lib/highlights/types"
 import { resolveAnchor } from "@/lib/highlights/anchor"
 import { offsetsToRange } from "@/lib/reader/dom-offsets"
 
+export interface HighlightAnchorRect {
+  left: number
+  top: number
+  bottom: number
+}
+
 export interface HighlightLayerProps {
   /** The live container the highlighted text actually lives in — either
    * `HtmlSurface`'s container (handed back via its `onContainerReady`) or
@@ -16,11 +22,12 @@ export interface HighlightLayerProps {
    * highlight's anchor is resolved against it. */
   surfaceText: string
   highlights: Highlight[]
-  onClickHighlight: (id: string) => void
+  onClickHighlight: (id: string, anchor?: HighlightAnchorRect) => void
 }
 
 interface PaintedRect {
   highlightId: string
+  exact: string
   color: string
   left: number
   top: number
@@ -51,6 +58,13 @@ function colorFor(color: string): string {
   return HIGHLIGHT_COLORS[color] ?? DEFAULT_COLOR
 }
 
+function highlightAriaLabel(exact: string): string {
+  const normalized = exact.replace(/\s+/g, " ").trim()
+  if (!normalized) return "Highlight"
+  const snippet = normalized.length > 60 ? `${normalized.slice(0, 59)}…` : normalized
+  return `Highlight: ${snippet}`
+}
+
 /** Structural equality for paint states, so geometry-driven recomputes that
  * change nothing (scroll, no-op ResizeObserver ticks) bail out instead of
  * re-rendering the overlay. */
@@ -61,6 +75,7 @@ function paintEquals(a: PaintState, b: PaintState): boolean {
     const rb = b.rects[i]
     if (
       ra.highlightId !== rb.highlightId ||
+      ra.exact !== rb.exact ||
       ra.color !== rb.color ||
       ra.left !== rb.left ||
       ra.top !== rb.top ||
@@ -150,6 +165,7 @@ export default function HighlightLayer({ surfaceRoot, surfaceText, highlights, o
         if (rect.width === 0 && rect.height === 0) continue
         painted.push({
           highlightId: highlight.id,
+          exact: highlight.anchor.exact,
           color: colorFor(highlight.color),
           left: rect.left - rootRect.left,
           top: rect.top - rootRect.top,
@@ -204,10 +220,10 @@ export default function HighlightLayer({ surfaceRoot, surfaceText, highlights, o
   // highlighted text anchors in the text itself. (The spans are empty
   // elements that sit after the whole article in DOM order — letting them
   // take the mousedown made the browser anchor the selection at the
-  // overlay's document position, selecting half the article; and releasing
-  // over one could silently delete the highlight.) A plain click — never the
-  // end of a drag-selection, hence the collapsed-selection guard — that
-  // lands inside a painted rect still removes that highlight.
+  // overlay's document position, selecting half the article.) A plain click —
+  // never the end of a drag-selection, hence the collapsed-selection guard —
+  // that lands inside a painted rect activates that highlight (e.g. opening
+  // its remove-confirmation popover).
   useEffect(() => {
     if (!surfaceRoot) return
     function handleSurfaceClick(event: MouseEvent) {
@@ -218,7 +234,11 @@ export default function HighlightLayer({ surfaceRoot, surfaceText, highlights, o
       const y = event.clientY - rootRect.top
       for (const rect of paintRef.current.rects) {
         if (x >= rect.left && x <= rect.left + rect.width && y >= rect.top && y <= rect.top + rect.height) {
-          onClickHighlightRef.current(rect.highlightId)
+          onClickHighlightRef.current(rect.highlightId, {
+            left: rootRect.left + rect.left,
+            top: rootRect.top + rect.top,
+            bottom: rootRect.top + rect.top + rect.height,
+          })
           return
         }
       }
@@ -228,17 +248,48 @@ export default function HighlightLayer({ surfaceRoot, surfaceText, highlights, o
   }, [surfaceRoot])
 
   // Window-level layout shifts (viewport resize; scroll listens in capture
-  // so inner-scroller surfaces that reflow on scroll are covered too).
+  // so inner-scroller surfaces that reflow on scroll are covered too, and is
+  // rAF-batched + passive to avoid synchronous layout thrashing during scroll).
   useEffect(() => {
+    let rafId: number | null = null
+    function scheduleRecompute() {
+      if (rafId !== null) return
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null
+        recompute()
+      })
+    }
+
     window.addEventListener("resize", recompute)
-    window.addEventListener("scroll", recompute, true)
+    window.addEventListener("scroll", scheduleRecompute, { capture: true, passive: true })
     return () => {
       window.removeEventListener("resize", recompute)
-      window.removeEventListener("scroll", recompute, true)
+      window.removeEventListener("scroll", scheduleRecompute, true)
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId)
+      }
     }
   }, [recompute])
 
   if (!surfaceRoot) return null
+
+  function activateRect(rect: PaintedRect, target: HTMLElement) {
+    const targetRect = target.getBoundingClientRect()
+    if (targetRect.width > 0 || targetRect.height > 0) {
+      onClickHighlight(rect.highlightId, {
+        left: targetRect.left,
+        top: targetRect.top,
+        bottom: targetRect.bottom,
+      })
+      return
+    }
+    const rootRect = surfaceRoot!.getBoundingClientRect()
+    onClickHighlight(rect.highlightId, {
+      left: rootRect.left + rect.left,
+      top: rootRect.top + rect.top,
+      bottom: rootRect.top + rect.top + rect.height,
+    })
+  }
 
   return (
     <div className="pointer-events-none absolute inset-0">
@@ -247,9 +298,13 @@ export default function HighlightLayer({ surfaceRoot, surfaceText, highlights, o
           key={`${rect.highlightId}-${i}`}
           role="button"
           tabIndex={0}
-          onClick={() => onClickHighlight(rect.highlightId)}
+          aria-label={highlightAriaLabel(rect.exact)}
+          onClick={(event) => activateRect(rect, event.currentTarget)}
           onKeyDown={(event) => {
-            if (event.key === "Enter" || event.key === " ") onClickHighlight(rect.highlightId)
+            if (event.key === "Enter" || event.key === " ") {
+              event.preventDefault()
+              activateRect(rect, event.currentTarget)
+            }
           }}
           className="pointer-events-none absolute rounded-[2px]"
           style={{

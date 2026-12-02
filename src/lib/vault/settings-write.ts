@@ -8,16 +8,42 @@ const SETTINGS_PATH = ".scispark/settings.json"
 // lost-update each other's top-level key. Keyed by storage identity.
 const settingsWriteQueue = new WeakMap<VaultStorage, Promise<void>>()
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
 /** Parsed .scispark/settings.json, or {} when missing/unparseable. */
 export async function readSettingsFile(storage: VaultStorage): Promise<Record<string, unknown>> {
   const raw = await storage.read(SETTINGS_PATH)
   if (raw == null) return {}
   try {
     const parsed = JSON.parse(raw)
-    return parsed !== null && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {}
+    return isPlainObject(parsed) ? parsed : {}
   } catch {
     return {}
   }
+}
+
+/** Strict reader used before mutating .scispark/settings.json so a corrupt
+ * file is never silently treated as {} and overwritten (which would wipe
+ * stored API keys and sibling settings). */
+async function readSettingsFileForWrite(storage: VaultStorage): Promise<Record<string, unknown>> {
+  const raw = await storage.read(SETTINGS_PATH)
+  if (raw == null) return {}
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    throw new Error(
+      "Settings file (.scispark/settings.json) contains invalid JSON and was not overwritten to protect stored keys.",
+    )
+  }
+  if (!isPlainObject(parsed)) {
+    throw new Error(
+      "Settings file (.scispark/settings.json) must be a JSON object and was not overwritten to protect stored keys.",
+    )
+  }
+  return parsed
 }
 
 /** Serialized read-modify-write of the whole settings file. `mutate` receives the
@@ -28,7 +54,7 @@ export async function withSettingsWrite(
 ): Promise<void> {
   const previous = settingsWriteQueue.get(storage) ?? Promise.resolve()
   const work = async (): Promise<void> => {
-    const file = await readSettingsFile(storage)
+    const file = await readSettingsFileForWrite(storage)
     const next = mutate(file)
     await storage.write(SETTINGS_PATH, JSON.stringify(next, null, 2))
   }

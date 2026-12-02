@@ -8,7 +8,9 @@ import { loadBundle, type Bundle } from "@/lib/vault/bundle"
 import { reviewCount } from "@/lib/wiki/review-queue"
 import { composePage } from "@/lib/wiki/authoring"
 import { wikiHref } from "@/lib/wiki/href"
-import { deriveWikiDashboard, type PaperShelfStatus, type ShelfEntry } from "@/lib/wiki/dashboard"
+import { deriveWikiDashboard, filterBundleByProject, type PaperShelfStatus, type ShelfEntry } from "@/lib/wiki/dashboard"
+import { listProjectsRemote } from "@/lib/projects/client"
+import type { ProjectSummary } from "@/lib/projects/types"
 import { displayTitle } from "@/lib/papers/title"
 import type { VaultStorage } from "@/lib/vault/storage"
 import { Tree } from "@/components/wiki/Tree"
@@ -65,9 +67,12 @@ function WikiIndexPageContent() {
   const requestedShelf = SHELF_ORDER.includes(searchParams.get("shelf") as PaperShelfStatus)
     ? searchParams.get("shelf") as PaperShelfStatus
     : null
+  const urlProjectId = searchParams.get("project")?.trim() || null
 
   const [storage, setStorage] = useState<VaultStorage | null>(null)
   const [bundle, setBundle] = useState<Bundle | null>(null)
+  const [projects, setProjects] = useState<ProjectSummary[]>([])
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(urlProjectId)
   const [inboxCount, setInboxCount] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -94,6 +99,20 @@ function WikiIndexPageContent() {
       cancelled = true
     }
   }, [refresh])
+
+  useEffect(() => {
+    let cancelled = false
+    listProjectsRemote()
+      .then((list) => {
+        if (!cancelled) setProjects(list)
+      })
+      .catch(() => {
+        if (!cancelled) setProjects([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   const handleNewNote = async () => {
     if (!storage) return
@@ -140,15 +159,44 @@ function WikiIndexPageContent() {
     setPrevRequestedShelf(requestedShelf)
     setViewAllShelf(requestedShelf)
   }
+  const [prevUrlProjectId, setPrevUrlProjectId] = useState(urlProjectId)
+  if (urlProjectId !== prevUrlProjectId) {
+    setPrevUrlProjectId(urlProjectId)
+    setSelectedProjectId(urlProjectId)
+    setViewAllShelf(null)
+  }
 
-  const dashboard = useMemo(() => (bundle ? deriveWikiDashboard(bundle) : null), [bundle])
+  const handleSelectProject = useCallback(
+    (nextProjectId: string | null) => {
+      setSelectedProjectId(nextProjectId)
+      setViewAllShelf(null)
+      const next = new URLSearchParams(searchParams.toString())
+      if (nextProjectId) next.set("project", nextProjectId)
+      else next.delete("project")
+      const qs = next.toString()
+      router.replace?.(qs ? `/wiki?${qs}` : "/wiki")
+    },
+    [router, searchParams],
+  )
+
+  const scopedBundle = useMemo(
+    () => (bundle ? filterBundleByProject(bundle, selectedProjectId) : null),
+    [bundle, selectedProjectId],
+  )
+
+  const dashboard = useMemo(() => (scopedBundle ? deriveWikiDashboard(scopedBundle) : null), [scopedBundle])
 
   const shelfAllEntries = useMemo(() => {
-    if (!bundle || !viewAllShelf) return null
-    return deriveWikiDashboard(bundle, { shelfLimit: Infinity }).shelves[viewAllShelf]
-  }, [bundle, viewAllShelf])
+    if (!scopedBundle || !viewAllShelf) return null
+    return deriveWikiDashboard(scopedBundle, { shelfLimit: Infinity }).shelves[viewAllShelf]
+  }, [scopedBundle, viewAllShelf])
 
   const isEmpty = bundle !== null && bundle.pages.size === 0
+  const isFilteredEmpty = !isEmpty && selectedProjectId !== null && scopedBundle !== null && scopedBundle.pages.size === 0
+  const dashboardHref = selectedProjectId ? `/wiki?project=${encodeURIComponent(selectedProjectId)}` : "/wiki"
+  const allPagesHref = selectedProjectId
+    ? `/wiki?view=all&project=${encodeURIComponent(selectedProjectId)}`
+    : "/wiki?view=all"
 
   return (
     <div className={`p-7 ${COMPANION_CLEARANCE}`}>
@@ -159,7 +207,7 @@ function WikiIndexPageContent() {
             {!isEmpty && (
               <div className="flex items-center gap-0.5 rounded-faq border border-border-warm p-0.5">
                 <Link
-                  href="/wiki"
+                  href={dashboardHref}
                   className={cn(
                     "rounded-pill px-3 py-1 text-[13px] tracking-body transition-colors",
                     view === "dashboard" ? "bg-orange text-on-accent" : "text-muted-text hover:text-espresso",
@@ -168,7 +216,7 @@ function WikiIndexPageContent() {
                   Dashboard
                 </Link>
                 <Link
-                  href="/wiki?view=all"
+                  href={allPagesHref}
                   className={cn(
                     "rounded-pill px-3 py-1 text-[13px] tracking-body transition-colors",
                     view === "all" ? "bg-orange text-on-accent" : "text-muted-text hover:text-espresso",
@@ -192,7 +240,54 @@ function WikiIndexPageContent() {
       />
 
       {error && (
-        <p className="mt-3 text-[13px] text-red-600">Error: {error}</p>
+        <p role="alert" className="mt-3 text-[13px] text-accent-ink">Error: {error}</p>
+      )}
+
+      {!isEmpty && (projects.length > 0 || selectedProjectId !== null) && (
+        <div
+          role="group"
+          aria-label="Filter wiki by research direction"
+          className="mt-4 flex flex-wrap items-center gap-1.5"
+        >
+          <button
+            type="button"
+            aria-pressed={selectedProjectId === null}
+            onClick={() => handleSelectProject(null)}
+            className={cn(
+              "rounded-pill border px-3 py-1 text-[12px] tracking-body transition-colors",
+              selectedProjectId === null
+                ? "border-orange bg-orange text-on-accent font-medium"
+                : "border-border-warm bg-light-surface text-muted-text hover:bg-card-surface hover:text-espresso",
+            )}
+          >
+            All
+          </button>
+          {projects.map((project) => {
+            const active = selectedProjectId === project.id
+            return (
+              <button
+                key={project.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => handleSelectProject(project.id)}
+                title={project.title}
+                className={cn(
+                  "max-w-[220px] truncate rounded-pill border px-3 py-1 text-[12px] tracking-body transition-colors",
+                  active
+                    ? "border-orange bg-orange text-on-accent font-medium"
+                    : "border-border-warm bg-light-surface text-muted-text hover:bg-card-surface hover:text-espresso",
+                )}
+              >
+                {project.title}
+              </button>
+            )
+          })}
+          {selectedProjectId !== null && !projects.some((project) => project.id === selectedProjectId) && (
+            <span className="rounded-pill border border-orange bg-card-surface px-3 py-1 text-[12px] text-espresso">
+              {selectedProjectId}
+            </span>
+          )}
+        </div>
       )}
 
       {!bundle ? (
@@ -207,9 +302,23 @@ function WikiIndexPageContent() {
             </Link>
           }
         />
-      ) : view === "all" ? (
+      ) : isFilteredEmpty ? (
+        <EmptyState
+          title="No pages in this direction yet"
+          hint="Add papers or notes to this project, or switch back to All."
+          action={
+            <button
+              type="button"
+              onClick={() => handleSelectProject(null)}
+              className="text-[13px] text-accent-ink hover:text-accent-ink-hover"
+            >
+              Show all pages
+            </button>
+          }
+        />
+      ) : view === "all" && scopedBundle ? (
         <div className="mt-6">
-          <Tree bundle={bundle} />
+          <Tree bundle={scopedBundle} />
         </div>
       ) : (
         dashboard && (

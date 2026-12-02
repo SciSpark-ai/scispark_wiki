@@ -4,8 +4,10 @@ import { readRecentEvents } from "../../events/log"
 import type { PaperRecord } from "../../papers/types"
 import { MockProvider } from "../../llm/mock-provider"
 import { DEFAULT_SETTINGS, type LLMSettings } from "../../llm/settings"
+import { DEFAULT_ENGINES } from "../../engines/contracts"
 import type { LLMResult } from "../../llm/types"
-import { runFeed, loadFeed, FEED_CACHE_PATH, type FeedStrategy } from "../feed"
+import { runFeed, loadFeed, FEED_CACHE_PATH, feedCachePath, isValidFeedProjectId, type FeedStrategy } from "../feed"
+import { createProject } from "../../projects/repository"
 import { FEEDBACK_PATH } from "../../recommendation/contract"
 import { recordRecommendationFeedback } from "../../recommendation/feedback"
 import { undoChangeset } from "../../vault/mutations"
@@ -143,14 +145,20 @@ describe("runFeed weighted pipeline", () => {
     const storage = await vault(), providerOverride = providers()
     const result = await runFeed(storage, { searchFn: async () => candidates(), settings: settingsWithKeys(), providerOverride, now: NOW })
     expect(result.items).toHaveLength(2)
-    expect(result.items[0].ranking).toMatchObject({ relevance: 100, venue: null, matchedTopics: ["sparse attention"], confidence: "abstract" })
-    expect(result.items[0].score).toBeCloseTo(94.6, 1)
+    expect(result.items[0].ranking).toMatchObject({
+      relevance: 100,
+      venue: expect.objectContaining({ score: 65, source: "Preprint repository", cohort: "preprint" }),
+      matchedTopics: ["sparse attention"],
+      confidence: "abstract",
+    })
+    expect(result.items[0].score).toBeCloseTo(96.1, 1)
     expect(result.items[0].whyThis).toBe("")
     expect(result.recommendation).toMatchObject({ weights: { relevance: 70, recency: 20, venue: 10 }, status: "ranked", fromDate: "2026-06-28", toDate: "2026-07-12" })
     expect(result.stats).toEqual({ retrieved: 3, ranked: 3 })
     expect(providerOverride.strong.calls).toHaveLength(1)
     expect(providerOverride.fast.calls).toHaveLength(1)
-    expect(providerOverride.fast.calls[0].req.messages[1].content).not.toContain("Hidden venue")
+    // Venue metadata is supplied strictly for scholarly-rigor context in assessment.
+    expect(providerOverride.fast.calls[0].req.messages[1].content).toContain("Hidden venue")
     expect(result.costUsd).toBeGreaterThan(0)
     expect(JSON.parse((await storage.read(FEED_CACHE_PATH))!)).toEqual(result)
     expect((await readRecentEvents(storage)).filter((e) => e.type === "feed_refresh")).toHaveLength(1)
@@ -199,14 +207,356 @@ describe("runFeed weighted pipeline", () => {
     await expect(runFeed(storage, { searchFn: async () => [], settings: settingsWithKeys(), providerOverride: providers(), now: NOW })).rejects.toThrow("No eligible papers")
     expect(await storage.read(FEED_CACHE_PATH)).toBe("previous")
   })
-  it("marks incomplete assessments unranked instead of trusting fabricated scores; preserves cache", async () => {
+  it("retains already-scored candidates with a partial-assessment warning when a batch omits indices or fails later (H10)", async () => {
     const storage = await vault()
     await storage.write(FEED_CACHE_PATH, "previous")
-    const p = providers([4]) // missing indices
+    const p = providers([4]) // only index 0 returned out of 3
+    const result = await runFeed(storage, { searchFn: async () => candidates(), settings: settingsWithKeys(), providerOverride: p, now: NOW })
+    expect(result.recommendation?.status).toBe("ranked")
+    expect(result.items).toHaveLength(1)
+    expect(result.items[0].ranking?.relevance).toBe(100)
+    expect(result.stats).toEqual({ retrieved: 3, ranked: 1 })
+    expect(result.recommendation?.warnings.join(" ")).toContain("1 of 3 candidates")
+    expect(await loadFeed(storage)).toEqual(result)
+  })
+  it("marks totally failed assessments unranked and preserves the previous cache", async () => {
+    const storage = await vault()
+    await storage.write(FEED_CACHE_PATH, "previous")
+    const p = providers([])
+    p.fast = new MockProvider([new Error("assessment provider down")])
     const result = await runFeed(storage, { searchFn: async () => candidates(), settings: settingsWithKeys(), providerOverride: p, now: NOW })
     expect(result.recommendation?.status).toBe("unranked")
     expect(result.items.every((item) => item.ranking?.total === null)).toBe(true)
     expect(await storage.read(FEED_CACHE_PATH)).toBe("previous")
+  })
+  it("runs API assessment batches with bounded concurrency (3, 50 papers) and pre-caps local CLI engines to 24 papers in <=2 serial batches", async () => {
+    const runWithSettings = async (settings: LLMSettings) => {
+      const storage = await vault()
+      let inFlight = 0
+      let maxInFlight = 0
+      const batchSizes: number[] = []
+      const fastProvider = {
+        id: "anthropic" as const,
+        complete: async (_model: string, req: { messages: Array<{ content: string }> }) => {
+          inFlight += 1
+          maxInFlight = Math.max(maxInFlight, inFlight)
+          await new Promise((resolve) => setTimeout(resolve, 15))
+          inFlight -= 1
+          const batchMatch = req.messages[1].content.match(/<<<PAPERS>>>\n([\s\S]*?)\n<<<END>>>/)
+          const parsed = JSON.parse(batchMatch![1]) as Array<{ index: number }>
+          batchSizes.push(parsed.length)
+          return llmResult({ assessments: parsed.map((p) => assessment(p.index, 4)) }, "claude-haiku-4-5")
+        },
+      }
+      const res = await runFeed(storage, {
+        searchFn: async () => candidates(50),
+        settings,
+        providerOverride: {
+          strong: new MockProvider([llmResult(ONE_QUERY_STRATEGY, "claude-opus-4-8")]),
+          fast: fastProvider,
+        },
+        now: NOW,
+      })
+      return { res, maxInFlight, batchSizes }
+    }
+
+    const apiRun = await runWithSettings(settingsWithKeys())
+    expect(apiRun.res.stats).toEqual({ retrieved: 50, ranked: 50 })
+    expect(apiRun.maxInFlight).toBe(3)
+    expect(apiRun.batchSizes).toEqual([20, 20, 10])
+
+    const localSettings: LLMSettings = {
+      ...DEFAULT_SETTINGS,
+      engines: { ...DEFAULT_ENGINES, kind: "claude-code" },
+    }
+    const localRun = await runWithSettings(localSettings)
+    expect(localRun.res.stats).toEqual({ retrieved: 50, ranked: 24 })
+    expect(localRun.maxInFlight).toBe(1)
+    expect(localRun.batchSizes).toEqual([12, 12])
+    expect(localRun.res.recommendation?.warnings.join(" ")).not.toContain("Some papers could not be assessed")
+  })
+  it("widens to 90 days after initial 14-day assessment when fewer than 4 papers pass relevance", async () => {
+    const storage = await vault()
+    const seenDates: string[] = []
+    const recentOffTopic = Array.from({ length: 16 }, (_, i) => paper({
+      title: `Unrelated notice ${i}`,
+      ids: { doi: `10.1000/recent-${i}` },
+      date: "2026-07-10",
+      abstract: "Sparse attention is barely mentioned in passing here.",
+      venue: "Journal of General Science",
+      source: "openalex",
+    }))
+    const olderRelevant = Array.from({ length: 5 }, (_, i) => paper({
+      title: `Sparse attention mechanism breakthrough ${i}`,
+      ids: { doi: `10.1000/older-${i}` },
+      date: "2026-05-20",
+      abstract: "Sparse attention methods evaluated thoroughly in transformer models.",
+      venue: "Journal of Machine Learning Research",
+      source: "openalex",
+    }))
+    const p = {
+      strong: new MockProvider([llmResult(ONE_QUERY_STRATEGY, "claude-opus-4-8")]),
+      fast: new MockProvider([
+        // Initial 14-day batch of 16: only index 0 passes relevance (>=50); remaining 15 score grade 0.
+        llmResult({ assessments: recentOffTopic.map((_, i) => assessment(i, i === 0 ? 4 : 0)) }, "claude-haiku-4-5"),
+        // Automatic 90-day fallback batch of 5: all 5 pass relevance.
+        llmResult({ assessments: olderRelevant.map((_, i) => assessment(i, 4)) }, "claude-haiku-4-5"),
+      ]),
+    }
+    const result = await runFeed(storage, {
+      searchFn: async (_s, _q, _limit, opts) => {
+        seenDates.push(opts!.fromDate!)
+        return opts!.fromDate === "2026-06-28" ? recentOffTopic : [...recentOffTopic, ...olderRelevant]
+      },
+      settings: settingsWithKeys(),
+      providerOverride: p,
+      now: NOW,
+    })
+    expect(seenDates).toEqual(["2026-06-28", "2026-04-13"])
+    expect(result.recommendation?.olderFromDate).toBe("2026-04-13")
+    expect(result.items).toHaveLength(6)
+    expect(p.fast.calls).toHaveLength(2)
+  })
+  it("continues remaining batches when an earlier batch omits indices under local CLI engines", async () => {
+    const storage = await vault()
+    const localSettings: LLMSettings = {
+      ...DEFAULT_SETTINGS,
+      engines: { ...DEFAULT_ENGINES, kind: "codex" },
+    }
+    const p = {
+      strong: new MockProvider([llmResult(ONE_QUERY_STRATEGY, "gpt-5")]),
+      fast: new MockProvider([
+        // Batch 1 (12 items): model omits 4 items, returning only indices 0..7.
+        llmResult({ assessments: Array.from({ length: 8 }, (_, i) => assessment(i, 4)) }, "gpt-5-mini"),
+        // Batch 2 (12 items): still runs and returns all 12 items.
+        llmResult({ assessments: Array.from({ length: 12 }, (_, i) => assessment(i, 4)) }, "gpt-5-mini"),
+      ]),
+    }
+    const result = await runFeed(storage, {
+      searchFn: async () => candidates(30),
+      settings: localSettings,
+      providerOverride: p,
+      now: NOW,
+    })
+    expect(p.fast.calls).toHaveLength(2)
+    expect(result.stats).toEqual({ retrieved: 30, ranked: 20 })
+    expect(result.items).toHaveLength(12)
+    expect(result.recommendation?.warnings.join(" ")).toContain("20 of 24 candidates")
+  })
+  it("injects saved/highlighted library signals into strategy and assessment while still excluding saved papers", async () => {
+    const storage = await vault()
+    await storage.write(
+      "wiki/papers/saved-eeg-study.md",
+      [
+        "---",
+        "type: paper",
+        'title: "Cortical Auditory Attention Decoding in Noise"',
+        "created: 2026-07-10",
+        "updated: 2026-07-10",
+        'venue: "Nature Neuroscience"',
+        'doi: "10.1038/saved-eeg"',
+        "tags: [auditory-attention, eeg]",
+        "related: []",
+        "sources: []",
+        "---",
+        "",
+        "# Cortical Auditory Attention Decoding in Noise",
+        "",
+        "## Abstract",
+        "",
+        "Wearable EEG decoding of selective auditory attention.",
+        "",
+      ].join("\n"),
+    )
+    const p = providers([4])
+    p.fast = new MockProvider([
+      llmResult(
+        {
+          assessments: [
+            {
+              ...assessment(0),
+              whyMatch: "Extends sparse attention to streaming transformer models matching your active topic.",
+              memoryMatches: [],
+            },
+          ],
+        },
+        "claude-haiku-4-5",
+      ),
+    ])
+    const savedDuplicate = paper({
+      title: "Cortical Auditory Attention Decoding in Noise",
+      ids: { doi: "10.1038/saved-eeg" },
+      date: "2026-07-11",
+      abstract: "Wearable EEG decoding.",
+      venue: "Nature Neuroscience",
+      source: "openalex",
+      sourceQuality: { isCore: true, twoYrMeanCitedness: 14.2, hIndex: 340, sourceType: "journal" },
+    })
+    const freshPaper = paper({
+      ...candidates(1)[0],
+      source: "openalex",
+      venue: "Nature Machine Intelligence",
+      sourceQuality: { isCore: true, twoYrMeanCitedness: 19.1, hIndex: 140, sourceType: "journal" },
+    })
+
+    const result = await runFeed(storage, {
+      searchFn: async () => [savedDuplicate, freshPaper],
+      settings: settingsWithKeys(),
+      providerOverride: p,
+      now: NOW,
+    })
+
+    // Strategy & assessment received the saved library signal...
+    expect(p.strong.calls[0].req.messages[1].content).toContain("savedLibrarySignals")
+    expect(p.strong.calls[0].req.messages[1].content).toContain("Nature Neuroscience")
+    expect(p.fast.calls[0].req.messages[1].content).toContain("Cortical Auditory Attention Decoding in Noise")
+    // ...while the already-saved paper stays excluded from the feed!
+    expect(result.items).toHaveLength(1)
+    expect(result.items[0].paper.title).toBe("Sparse attention study 0")
+    expect(result.items[0].ranking?.assessment?.whyMatch).toContain("Extends sparse attention")
+    expect(result.items[0].paper.sourceQuality?.isCore).toBe(true)
+    expect(await loadFeed(storage)).toEqual(result)
+  })
+
+  it("validates project feed slugs strictly to prevent path traversal", () => {
+    expect(feedCachePath()).toBe(FEED_CACHE_PATH)
+    expect(feedCachePath(null)).toBe(FEED_CACHE_PATH)
+    expect(feedCachePath("auditory-eeg")).toBe(".scispark/feed/projects/auditory-eeg.json")
+    expect(isValidFeedProjectId("auditory-eeg")).toBe(true)
+    for (const bad of ["", "../secret", "a/b", "UpperCase", "has space", "bad_underscore", "a".repeat(81)]) {
+      expect(isValidFeedProjectId(bad)).toBe(false)
+      expect(() => feedCachePath(bad)).toThrow(/Invalid project feed id/i)
+    }
+  })
+
+  it("scopes per-project track feeds strictly to project focus and members without clobbering global cache", async () => {
+    const storage = await vault()
+    // Seed an existing global feed cache and an unrelated global interest.
+    await storage.write("interests.md", "# Interests\n\n## Active topics\n\n- quantum cryptography\n- sparse attention\n")
+    await storage.write(FEED_CACHE_PATH, JSON.stringify({
+      generatedAt: "2026-07-01T00:00:00.000Z",
+      items: [],
+      costUsd: 0,
+      strategy: ONE_QUERY_STRATEGY,
+      stats: { retrieved: 0, ranked: 0 },
+    }))
+
+    const { result: project } = await createProject(storage, {
+      title: "Auditory EEG Decoding",
+      description: "Wearable ear-EEG decoding of selective auditory attention",
+      instructions: "Focus on human empirical studies using EEG.",
+      overview: "Track neural speech tracking benchmarks.",
+      now: NOW(),
+    })
+
+    // Add one member paper in this project and one unrelated paper in another project.
+    await storage.write(
+      "wiki/papers/track-member.md",
+      [
+        "---",
+        "type: paper",
+        'title: "Ear-EEG Speech Envelope Tracking"',
+        "created: 2026-07-10",
+        "updated: 2026-07-10",
+        'venue: "Journal of Neural Engineering"',
+        'doi: "10.1088/track-member"',
+        "tags: [ear-eeg, speech-tracking]",
+        `projects: [${project.id}]`,
+        "related: []",
+        "sources: []",
+        "---",
+        "",
+        "# Ear-EEG Speech Envelope Tracking",
+        "",
+      ].join("\n"),
+    )
+    await storage.write(
+      "wiki/papers/other-project-paper.md",
+      [
+        "---",
+        "type: paper",
+        'title: "Quantum Key Distribution Survey"',
+        "created: 2026-07-10",
+        "updated: 2026-07-10",
+        'venue: "PRL"',
+        'doi: "10.1103/other-project"',
+        "tags: [quantum-crypto]",
+        "projects: [other-track]",
+        "related: []",
+        "sources: []",
+        "---",
+        "",
+        "# Quantum Key Distribution Survey",
+        "",
+      ].join("\n"),
+    )
+
+    const trackCandidate = paper({
+      title: "Wearable Ear-EEG Selective Attention Study",
+      ids: { doi: "10.1000/ear-eeg-new" },
+      date: "2026-07-12",
+      abstract: "Empirical human study of wearable ear-EEG decoding of selective auditory attention.",
+      venue: "Journal of Neuroscience",
+      source: "pubmed",
+    })
+    const p = {
+      strong: new MockProvider([
+        llmResult({ queries: [{ source: "pubmed", query: "ear-EEG auditory attention", rationale: "track focus" }] }, "claude-opus-4-8"),
+      ]),
+      fast: new MockProvider([
+        llmResult(
+          {
+            assessments: [
+              {
+                index: 0,
+                question: { grade: 4, evidence: "wearable ear-EEG decoding" },
+                topic: { grade: 4, evidence: "selective auditory attention" },
+                approach: { grade: 4, evidence: "Empirical human study" },
+                matches: [{ topic: "auditory eeg decoding", evidence: "wearable ear-EEG decoding" }],
+                excluded: false,
+                memoryMatches: [],
+                whyMatch: "Empirical ear-EEG study aligned with your Auditory EEG Decoding track.",
+              },
+            ],
+          },
+          "claude-haiku-4-5",
+        ),
+      ]),
+    }
+
+    const result = await runFeed(storage, {
+      projectId: project.id,
+      searchFn: async () => [trackCandidate],
+      settings: settingsWithKeys(),
+      providerOverride: p,
+      now: NOW,
+    })
+
+    expect(result.projectId).toBe(project.id)
+    expect(result.projectTitle).toBe("Auditory EEG Decoding")
+    expect(result.items).toHaveLength(1)
+
+    // Strategy and assessment received the project focus + member paper, NOT unrelated global interests/papers.
+    const strategyInput = p.strong.calls[0].req.messages[1].content
+    expect(strategyInput).toContain("Auditory EEG Decoding")
+    expect(strategyInput).toContain("Ear-EEG Speech Envelope Tracking")
+    expect(strategyInput).not.toContain("quantum cryptography")
+    expect(strategyInput).not.toContain("Quantum Key Distribution Survey")
+
+    // Project cache is stored separately from the global cache.
+    expect(await loadFeed(storage, project.id)).toEqual(result)
+    expect((await loadFeed(storage))?.generatedAt).toBe("2026-07-01T00:00:00.000Z")
+
+    // Nonexistent project fails cleanly.
+    await expect(
+      runFeed(storage, {
+        projectId: "missing-track",
+        searchFn: async () => [trackCandidate],
+        settings: settingsWithKeys(),
+        providerOverride: p,
+        now: NOW,
+      }),
+    ).rejects.toThrow(/project not found/i)
   })
   it("does not overwrite a useful previous feed when every candidate is irrelevant", async () => {
     const storage = await vault()

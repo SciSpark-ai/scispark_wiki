@@ -25,6 +25,12 @@ export interface TrendingSettings {
   /** Manual fields are authoritative. An empty manual list must be repaired,
    * never silently auto-derived. */
   anchorsOverridden: boolean
+  /**
+   * Normalized fingerprint of the interest labels used to auto-derive `anchors`
+   * when `anchorsOverridden` is false. Allows automatic re-derivation when the
+   * user's Profile interests later change. Omitted for manual selections.
+   */
+  derivedFromFingerprint?: string
 }
 
 export const DEFAULT_TRENDING_SETTINGS: TrendingSettings = {
@@ -110,11 +116,17 @@ export function normalizeTrendingSettings(raw: unknown): TrendingSettings {
       return isAnchor(anchor) ? [anchor as AnchorDiscipline] : []
     }).slice(0, MAX_ANCHORS)
     : DEFAULT_TRENDING_SETTINGS.anchors
+  const anchorsOverridden = typeof t.anchorsOverridden === "boolean" ? t.anchorsOverridden : DEFAULT_TRENDING_SETTINGS.anchorsOverridden
+  const derivedFromFingerprint =
+    !anchorsOverridden && typeof t.derivedFromFingerprint === "string" && t.derivedFromFingerprint.trim().length > 0
+      ? t.derivedFromFingerprint
+      : undefined
   return {
     fields,
     cadence: isCadence(t.cadence) ? t.cadence : DEFAULT_TRENDING_SETTINGS.cadence,
     anchors,
-    anchorsOverridden: typeof t.anchorsOverridden === "boolean" ? t.anchorsOverridden : DEFAULT_TRENDING_SETTINGS.anchorsOverridden,
+    anchorsOverridden,
+    ...(derivedFromFingerprint ? { derivedFromFingerprint } : {}),
   }
 }
 
@@ -133,25 +145,46 @@ export async function saveTrendingSettings(storage: VaultStorage, settings: Tren
 }
 
 /**
- * Patches ONLY the `anchors` key, re-reading the current trending section
- * INSIDE the settings write-lock. The board orchestrator derives anchors from
- * network calls that take seconds; a snapshot-then-write would silently revert
- * a cadence/fields edit the user made in that window (the same lost-update
- * class M12 closed for the `llm` section). A manual edit or another completed
- * derivation wins over this late result. Returns the authoritative scope.
+ * Patches ONLY the `anchors` (and `derivedFromFingerprint`) keys, re-reading
+ * the current trending section INSIDE the settings write-lock. The board
+ * orchestrator derives anchors from network calls that take seconds; a
+ * snapshot-then-write would silently revert a cadence/fields edit the user made
+ * in that window (the same lost-update class M12 closed for the `llm` section).
+ * A manual edit always wins over a late derivation, while a newer fingerprint
+ * is allowed to update previously auto-derived anchors. Returns the
+ * authoritative scope.
  */
-export async function saveDerivedAnchors(storage: VaultStorage, anchors: AnchorDiscipline[]): Promise<AnchorDiscipline[]> {
+export async function saveDerivedAnchors(
+  storage: VaultStorage,
+  anchors: AnchorDiscipline[],
+  derivedFromFingerprint?: string,
+): Promise<AnchorDiscipline[]> {
   let result: AnchorDiscipline[] = []
   await withSettingsWrite(storage, (file) => {
     const current = normalizeTrendingSettings(file.trending)
-    if (current.anchorsOverridden || current.anchors.length) {
+    if (current.anchorsOverridden) {
+      const error = manualAnchorError(current)
+      if (error) throw new Error(error)
+      result = current.anchors
+      return file
+    }
+    const alreadyDerivedForSameInput =
+      current.anchors.length > 0 &&
+      (derivedFromFingerprint === undefined || current.derivedFromFingerprint === derivedFromFingerprint)
+    if (alreadyDerivedForSameInput) {
       const error = manualAnchorError(current)
       if (error) throw new Error(error)
       result = current.anchors
       return file
     }
     result = anchors.slice(0, MAX_ANCHORS)
-    return { ...file, trending: { ...current, anchors: result } }
+    const next: TrendingSettings = { ...current, anchors: result }
+    if (derivedFromFingerprint) {
+      next.derivedFromFingerprint = derivedFromFingerprint
+    } else {
+      delete next.derivedFromFingerprint
+    }
+    return { ...file, trending: next }
   })
   return result
 }

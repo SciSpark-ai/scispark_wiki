@@ -1,9 +1,9 @@
-import { readLedger, withLedger } from "@/lib/runs/ledger"
+import { readLedger, recordOrchestratorRun } from "@/lib/runs/ledger"
 import { ndjsonSkillRoute, getSkillTestOverrides } from "@/lib/server/skill-route"
 import { buildProvider, loadSettings, resolveTier, usesLocalEngine } from "@/lib/llm/settings"
 import { nodeFeedSearchFn } from "@/lib/papers/node-search"
 import { runFeed, type FeedStage } from "@/lib/skills/feed"
-import { loadFeed } from "@/lib/skills/feed-cache"
+import { feedCachePath, loadFeed } from "@/lib/skills/feed-cache"
 import type { VaultStorage } from "@/lib/vault/storage"
 import {
   skillSingleFlightFor,
@@ -11,6 +11,62 @@ import {
 } from "@/lib/server/skill-singleflight-state"
 
 const assessmentFailure = "AI relevance assessment did not complete. Your previous feed is still shown. Check your AI connection in Settings before retrying."
+
+/** Per-project active refreshes anchored to the vault's single-flight state object
+ * so `resetFeedRefreshForTests()` automatically resets project tracks alongside the global track. */
+const projectFeedsByState = new WeakMap<
+  ReturnType<typeof skillSingleFlightFor>,
+  Map<string, ActiveFeedRefresh>
+>()
+
+function normalizeProjectId(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== "string") throw new Error("projectId must be a string")
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  // Strict slug validation prevents path traversal before touching vault storage.
+  feedCachePath(trimmed)
+  return trimmed
+}
+
+function getActiveFeed(vault: VaultStorage, projectId?: string): ActiveFeedRefresh | null {
+  const state = skillSingleFlightFor(vault)
+  if (!projectId) return state.feed
+  return projectFeedsByState.get(state)?.get(projectId) ?? null
+}
+
+function setActiveFeed(vault: VaultStorage, projectId: string | undefined, active: ActiveFeedRefresh | null): void {
+  const state = skillSingleFlightFor(vault)
+  if (!projectId) {
+    state.feed = active
+    return
+  }
+  let map = projectFeedsByState.get(state)
+  if (!map) {
+    map = new Map()
+    projectFeedsByState.set(state, map)
+  }
+  if (active) map.set(projectId, active)
+  else map.delete(projectId)
+}
+
+async function parseGetInput(request: Request): Promise<{ cachedAt: string | null; projectId?: string }> {
+  const url = new URL(request.url)
+  return {
+    cachedAt: request.headers.get("x-feed-generated-at"),
+    projectId: normalizeProjectId(url.searchParams.get("projectId")),
+  }
+}
+
+async function parsePostInput(request: Request): Promise<{ projectId?: string }> {
+  const raw = await request.text()
+  if (!raw.trim()) return {}
+  const parsed = JSON.parse(raw) as unknown
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Invalid feed refresh request body")
+  }
+  return { projectId: normalizeProjectId((parsed as { projectId?: unknown }).projectId) }
+}
 
 /** Older route versions recorded degraded replacements as ok. Read only the
  * bounded skill records newer than the retained cache; never rewrite history or
@@ -60,22 +116,28 @@ async function observe(state: ActiveFeedRefresh, emit: (event: object) => void) 
   }
 }
 
-/** Reconnect to this profile's active run without ever starting provider work.
+/** Reconnect to this profile's active run (global or project track) without ever starting provider work.
  * A null result means there is no active run; Home loads the persisted feed.
  * The shared stream helper disconnects only this observer on navigation. */
-export const GET = ndjsonSkillRoute<string | null>(async (cachedAt, vault, emit) => {
-  const existing = skillSingleFlightFor(vault).feed
+export const GET = ndjsonSkillRoute<{ cachedAt: string | null; projectId?: string }>(async ({ cachedAt, projectId }, vault, emit) => {
+  const existing = getActiveFeed(vault, projectId)
   if (existing) return observe(existing, emit)
   // Read-only readiness also explains an unavailable saved model on old runs
   // whose historical ledger predates explicit degraded-outcome recording.
   await checkModels(await loadSettings(vault))
-  const cached = await loadFeed(vault)
-  const [latest, previous] = (await readLedger(vault, { limit: 200 })).filter(run => run.orchestrator === "feed-refresh")
+  const cached = await loadFeed(vault, projectId)
+  const matchesTrack = (run: { meta?: Record<string, unknown> }) => {
+    const recordedProjectId = typeof run.meta?.projectId === "string" ? run.meta.projectId : undefined
+    return recordedProjectId === projectId
+  }
+  const [latest, previous] = (await readLedger(vault, { limit: 200 })).filter(
+    (run) => run.orchestrator === "feed-refresh" && matchesTrack(run),
+  )
   if (latest && (!cached || latest.ts >= cached.generatedAt)
     && (latest.status === "failed" || (latest.status === "degraded" && latest.meta?.cacheUpdated === false))) {
     throw new Error(latest.reason ?? "The last refresh did not update your feed. Your previous papers remain available.")
   }
-  if (cached && latest?.status === "ok" && latest.meta?.cacheUpdated === undefined
+  if (!projectId && cached && latest?.status === "ok" && latest.meta?.cacheUpdated === undefined
     && await legacyAssessmentFailed(vault, Math.max(Date.parse(cached.generatedAt), previous ? Date.parse(previous.ts) : 0), Date.parse(latest.ts))) {
     throw new Error(assessmentFailure)
   }
@@ -86,18 +148,17 @@ export const GET = ndjsonSkillRoute<string | null>(async (cachedAt, vault, emit)
     if (cached && cached.generatedAt !== cachedAt) return cached
   }
   return null
-}, async (request) => request.headers.get("x-feed-generated-at"))
+}, parseGetInput)
 
 /**
- * POST /api/skills/feed/refresh — body `{}`, streaming NDJSON progress.
+ * POST /api/skills/feed/refresh — body `{ projectId? }`, streaming NDJSON progress.
  *
- * The provider pipeline is single-flight per vault: reloading, navigating,
- * or opening another tab while a refresh is running joins that exact promise
- * and receives its current/future stage instead of paying for duplicate work.
+ * The provider pipeline is single-flight per vault AND per track (`global` vs
+ * `projectId`): reloading or switching tabs joins that track's active promise,
+ * while refreshing Track A never clobbers Track B's job or cache.
  */
-export const POST = ndjsonSkillRoute<Record<string, never>>(async (_input, vault, emit) => {
-  const skillSingleFlightState = skillSingleFlightFor(vault)
-  const existing = skillSingleFlightState.feed
+export const POST = ndjsonSkillRoute<{ projectId?: string }>(async ({ projectId }, vault, emit) => {
+  const existing = getActiveFeed(vault, projectId)
   if (existing) return observe(existing, emit)
 
   // Start on the next microtask so the active state is visible before any async
@@ -108,40 +169,61 @@ export const POST = ndjsonSkillRoute<Record<string, never>>(async (_input, vault
     listeners: new Set([emit]),
     promise: Promise.resolve().then(async () => {
       const overrides = getSkillTestOverrides()
-      const result = await withLedger(vault, { orchestrator: "feed-refresh", trigger: "user" }, async () => {
+      const trackMeta = projectId ? { projectId } : {}
+      let outcome: { feed: Awaited<ReturnType<typeof runFeed>>; reason?: string }
+      try {
         const settings = await loadSettings(vault)
         await checkModels(settings)
-        const result = await runFeed(vault, {
+        const feed = await runFeed(vault, {
           searchFn: overrides.searchFn ?? nodeFeedSearchFn(vault),
           settings,
           providerOverride: overrides.providerOverride,
           onStage: (stage) => broadcast(state, stage),
+          projectId,
         })
-        const cached = await loadFeed(vault)
-        const cacheUpdated = cached?.generatedAt === result.generatedAt
-        const unranked = result.recommendation?.status === "unranked"
+        const cached = await loadFeed(vault, projectId)
+        const cacheUpdated = cached?.generatedAt === feed.generatedAt
+        const unranked = feed.recommendation?.status === "unranked"
         const reason = !cacheUpdated
           ? unranked
             ? assessmentFailure
             : "No new recommendations met the relevance threshold. Your previous feed is still shown."
           : undefined
-        const degraded = !cacheUpdated || unranked || result.recommendation?.warnings.some(warning => warning.startsWith("AI search planning"))
-          || result.recommendation?.retrieval.some(trace => trace.error)
-        return { result: { feed: result, reason }, status: degraded ? "degraded" : "ok", reason, costUsd: result.costUsd,
-          meta: { itemCount: result.items.length, generatedAt: result.generatedAt, cacheUpdated } }
-      })
+        const degraded = !cacheUpdated || unranked
+          || feed.recommendation?.warnings.some(warning => warning.startsWith("AI search planning") || warning.startsWith("AI relevance assessment"))
+          || feed.recommendation?.retrieval.some(trace => trace.error)
+        await recordOrchestratorRun(vault, {
+          orchestrator: "feed-refresh",
+          trigger: "user",
+          status: degraded ? "degraded" : "ok",
+          reason,
+          costUsd: feed.costUsd,
+          meta: { ...trackMeta, itemCount: feed.items.length, generatedAt: feed.generatedAt, cacheUpdated },
+        })
+        outcome = { feed, reason }
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err)
+        await recordOrchestratorRun(vault, {
+          orchestrator: "feed-refresh",
+          trigger: "user",
+          status: "failed",
+          reason,
+          ...(projectId ? { meta: trackMeta } : {}),
+        })
+        throw err
+      }
       // A rejected replacement must not briefly replace the page with results
       // that disappear on navigation. Report the durable outcome instead.
-      if (result.reason) throw new Error(result.reason)
-      return result.feed
+      if (outcome.reason) throw new Error(outcome.reason)
+      return outcome.feed
     }),
   }
-  skillSingleFlightState.feed = state
+  setActiveFeed(vault, projectId, state)
 
   try {
     return await state.promise
   } finally {
     state.listeners.delete(emit)
-    if (skillSingleFlightState.feed === state) skillSingleFlightState.feed = null
+    if (getActiveFeed(vault, projectId) === state) setActiveFeed(vault, projectId, null)
   }
-})
+}, parsePostInput)

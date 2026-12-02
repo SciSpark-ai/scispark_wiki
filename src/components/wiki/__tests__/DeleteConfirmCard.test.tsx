@@ -89,7 +89,7 @@ describe("DeleteConfirmCard", () => {
     expect(confirmButton?.disabled).toBe(false)
   })
 
-  it("renders the page title in the confirm copy", () => {
+  it("renders the page title in the confirm copy and points to History -> Changes Undo", () => {
     const html = renderToStaticMarkup(
       <DeleteConfirmCard
         title="Attention Mechanism"
@@ -101,5 +101,10 @@ describe("DeleteConfirmCard", () => {
       />,
     )
     expect(html).toContain("Attention Mechanism")
+    expect(html).toContain("History → Changes")
+    expect(html).toContain("/history?tab=changes")
+    expect(html).toContain("Undo")
+    expect(html).not.toContain("no one-click undo yet")
+    expect(html).not.toContain("text-red-")
   })
 })

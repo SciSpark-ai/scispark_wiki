@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest"
 import {
   recordNavigation,
+  recordBackNavigation,
   hasInAppHistory,
   NAV_CURRENT_KEY,
   NAV_DEPTH_KEY,
@@ -74,5 +75,52 @@ describe("nav-history", () => {
     }
     expect(() => recordNavigation("/a", throwing)).not.toThrow()
     expect(hasInAppHistory(throwing)).toBe(false)
+  })
+
+  it("steps back cleanly so returning to the landing page clears in-app history", () => {
+    const store = fakeStore()
+    recordNavigation("/paper/a", store)
+    recordNavigation("/paper/b", store)
+    expect(hasInAppHistory(store)).toBe(true)
+
+    expect(recordBackNavigation(store)).toBe(true)
+    expect(store.data[NAV_CURRENT_KEY]).toBe("/paper/a")
+    expect(store.data[NAV_DEPTH_KEY]).toBe("1")
+    expect(hasInAppHistory(store)).toBe(false)
+
+    // Subsequent route-effect sync for /paper/a must stay at depth 1 (not inflate!)
+    recordNavigation("/paper/a", store)
+    expect(hasInAppHistory(store)).toBe(false)
+    expect(recordBackNavigation(store)).toBe(false)
+  })
+
+  it("tracks browser Back/Forward popstate and truncates forward stack on new push", () => {
+    const store = fakeStore()
+    recordNavigation("/", store)
+    recordNavigation("/wiki", store)
+    recordNavigation("/paper/x", store)
+    expect(store.data[NAV_DEPTH_KEY]).toBe("3")
+
+    // Browser Back to /wiki
+    recordNavigation("/wiki", store, { isPopstate: true })
+    expect(store.data[NAV_DEPTH_KEY]).toBe("2")
+    expect(hasInAppHistory(store)).toBe(true)
+
+    // Browser Back to landing /
+    recordNavigation("/", store, { isPopstate: true })
+    expect(store.data[NAV_DEPTH_KEY]).toBe("1")
+    expect(hasInAppHistory(store)).toBe(false)
+
+    // Browser Forward back to /wiki
+    recordNavigation("/wiki", store, { isPopstate: true })
+    expect(store.data[NAV_DEPTH_KEY]).toBe("2")
+    expect(hasInAppHistory(store)).toBe(true)
+
+    // Pushing /projects truncates the old forward branch (/paper/x)
+    recordNavigation("/projects", store)
+    expect(store.data[NAV_DEPTH_KEY]).toBe("3")
+    recordNavigation("/paper/x", store, { isPopstate: true })
+    // Unknown popstate entry resets conservatively so Back never ejects
+    expect(hasInAppHistory(store)).toBe(false)
   })
 })

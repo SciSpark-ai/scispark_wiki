@@ -6,22 +6,63 @@ import type { ReviewAction, ReviewRun } from "@/lib/review/contracts"
 import { Button } from "@/components/ui/Button"
 import { useUIStore } from "@/stores/ui-store"
 
+function isPermanentReviewError(error: unknown): boolean {
+  if (typeof error === "object" && error !== null && "status" in error) {
+    const code = Number((error as { status?: unknown }).status)
+    if (code === 400 || code === 404 || code === 410) return true
+  }
+  const message = error instanceof Error ? error.message : String(error)
+  return /\b(404|not found|identity mismatch|invalid|does not exist|no such|deleted|removed|corrupt)\b/i.test(message)
+}
+
 export function useReview(id: string) {
   const [snapshot, setSnapshot] = useState<Awaited<ReturnType<typeof readReview>> | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const alive = useRef(true)
   const status = useRef<string | null>(null)
+  const stopped = useRef(false)
+  const timerRef = useRef<number | null>(null)
   const refresh = useCallback(async () => {
-    try { const next = await readReview(id); if (alive.current) { status.current = next.run.status; setSnapshot(next) } }
-    catch (e) { if (alive.current) setError(e instanceof Error ? e.message : "Could not load review") }
+    try {
+      const next = await readReview(id)
+      if (alive.current) {
+        status.current = next.run.status
+        stopped.current = false
+        setError(null)
+        setSnapshot(next)
+      }
+    } catch (e) {
+      if (alive.current) {
+        setError(e instanceof Error ? e.message : "Could not load review")
+        if (!status.current && isPermanentReviewError(e)) {
+          stopped.current = true
+          if (timerRef.current !== null) {
+            clearInterval(timerRef.current)
+            timerRef.current = null
+          }
+        }
+      }
+    }
   }, [id])
   useEffect(() => {
-    alive.current = true; void refresh()
-    const timer = window.setInterval(() => { if (!status.current || ["queued", "running"].includes(status.current)) void refresh() }, 2500)
+    alive.current = true
+    status.current = null
+    stopped.current = false
+    void refresh()
+    timerRef.current = window.setInterval(() => {
+      if (!stopped.current && (!status.current || ["queued", "running"].includes(status.current))) void refresh()
+    }, 2500)
     const changed = () => { void refresh() }
     window.addEventListener("review-changed", changed)
-    return () => { alive.current = false; clearInterval(timer); window.removeEventListener("review-changed", changed) }
+    return () => {
+      alive.current = false
+      if (timerRef.current !== null) {
+        clearInterval(timerRef.current)
+        timerRef.current = null
+      }
+      window.removeEventListener("review-changed", changed)
+    }
   }, [refresh])
   const act = async (action: ReviewAction) => {
     setBusy(true); setError(null)
@@ -32,7 +73,7 @@ export function useReview(id: string) {
   return { snapshot, error, busy, act }
 }
 const inputClass = "mt-1 w-full rounded-xl border border-border-warm bg-page-bg px-3 py-2 text-sm text-espresso focus:outline-orange"
-export function ReviewBlock({ id }: { id: string }) {
+export function ReviewBlock({ id, onOpenReport }: { id: string; onOpenReport?: () => void }) {
   const { snapshot, error, busy, act } = useReview(id)
   const openSettings = useUIStore((state) => state.openSettingsModal)
   const run = snapshot?.run
@@ -41,7 +82,7 @@ export function ReviewBlock({ id }: { id: string }) {
   const coverageLimited = run.versions.at(-1)?.answerCoverage?.status === "limited"
   const sourceChecksPassed = run.versions.at(-1)?.verification === "checked-draft"
   const active = run.status === "running" || run.status === "queued"
-  const open = () => window.dispatchEvent(new CustomEvent("open-review-report", { detail: id }))
+  const open = onOpenReport ?? (() => window.dispatchEvent(new CustomEvent("open-review-report", { detail: id })))
   return <section className="mt-4 border-t border-border-warm pt-4" aria-label="Literature review">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h3 className="font-heading text-xl text-espresso">{run.status === "awaiting-approval" ? "Your review brief" : run.status === "paused" && run.error ? "Review needs attention" : run.stage}</h3>
@@ -84,6 +125,7 @@ function PdfAttachment({ run }: { run: ReviewRun }) {
   const [file, setFile] = useState<File | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  const fileInputRef = useRef<HTMLInputElement>(null)
   return <details className="mt-3 text-sm text-espresso"><summary className="cursor-pointer">Add a paper PDF (optional){run.uploads.length ? ` · ${run.uploads.length} attached` : ""}</summary>
     <p className="mt-2 text-xs leading-relaxed text-muted-text">Use a PDF you are allowed to share with your configured AI provider. Up to 5 MB; readable text only. Extraction is capped at 50 pages and 45,000 characters.</p>
     {run.uploads.map((u) => <p key={u.hash} className="mt-2 text-xs">Attached: {u.name}</p>)}
@@ -94,12 +136,14 @@ function PdfAttachment({ run }: { run: ReviewRun }) {
       try {
         const response = await fetch(`/api/reviews/${run.id}/pdf`, { method: "POST", body: form })
         const result = await response.json(); if (!response.ok) throw new Error(result.error ?? "Could not attach PDF")
-        setTitle(""); setDoi(""); setFile(null); window.dispatchEvent(new Event("review-changed"))
+        setTitle(""); setDoi(""); setFile(null)
+        if (fileInputRef.current) fileInputRef.current.value = ""
+        window.dispatchEvent(new Event("review-changed"))
       } catch (e) { setError(e instanceof Error ? e.message : String(e)) } finally { setBusy(false) }
     }}>
       <label className="block">Paper title<input required minLength={10} value={title} className={inputClass} onChange={(e) => setTitle(e.target.value)} /></label>
       <label className="block">DOI (optional)<input value={doi} className={inputClass} onChange={(e) => setDoi(e.target.value)} /></label>
-      <label className="block">PDF file<input type="file" accept="application/pdf,.pdf" className="mt-1 block w-full text-xs" onChange={(e) => setFile(e.target.files?.[0] ?? null)} /></label>
+      <label className="block">PDF file<input ref={fileInputRef} type="file" accept="application/pdf,.pdf" className="mt-1 block w-full text-xs" onChange={(e) => setFile(e.target.files?.[0] ?? null)} /></label>
       <label className="flex items-start gap-2 text-xs leading-relaxed"><input type="checkbox" required />I may use this PDF and send its extracted text to my AI provider.</label>
       <Button type="submit" disabled={busy || !file || run.uploads.length >= 4}>{busy ? "Reading PDF…" : "Attach PDF"}</Button>
       {error && <p role="alert" className="text-xs">{error}</p>}

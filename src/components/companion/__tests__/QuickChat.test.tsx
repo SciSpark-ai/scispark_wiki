@@ -123,4 +123,44 @@ describe("selected passages in Sparky", () => {
     expect(host.querySelector('a[href="/wiki/queries/cnnt"]')).not.toBeNull()
     expect(askChatRemote).not.toHaveBeenCalled()
   })
+
+  it("does not overwrite global scispark:active-chat with a paper-scoped QuickChat id", async () => {
+    sessionStorage.setItem("scispark:active-chat", "chat_global_main")
+    vi.mocked(askChatRemote).mockResolvedValue({ sessionId: "chat_selection", message: session.messages[1] })
+    render(); await flush()
+
+    const textarea = host.querySelector<HTMLTextAreaElement>("textarea")!
+    act(() => {
+      Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "Explain this method")
+      textarea.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click()
+    })
+    await flush()
+
+    expect(sessionStorage.getItem("scispark:active-chat")).toBe("chat_global_main")
+    expect(sessionStorage.getItem("scispark:quick-chat:attention")).toBeTruthy()
+  })
+
+  it("preserves the composer draft when a manual send fails and constrains panel height below MobileNav", async () => {
+    vi.mocked(askChatRemote).mockRejectedValueOnce(new Error("Temporary outage"))
+    render(); await flush()
+
+    const dialog = host.querySelector("#sparky-quick-chat")!
+    expect(dialog.className).toContain("max-h-[calc(100dvh-144px)]")
+
+    const textarea = host.querySelector<HTMLTextAreaElement>("textarea")!
+    act(() => {
+      Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "Keep my typed draft")
+      textarea.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click()
+    })
+    await flush()
+
+    expect(host.textContent).toContain("Temporary outage")
+    expect(textarea.value).toBe("Keep my typed draft")
+  })
 })

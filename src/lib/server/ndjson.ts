@@ -35,6 +35,29 @@ interface NdjsonEvent {
  * a failure.
  */
 export async function readNdjson(res: Response, onEvent: (event: NdjsonEvent) => void): Promise<unknown> {
+  if (!res.ok) {
+    const fallback = res.statusText
+      ? `Request failed (${res.status} ${res.statusText})`
+      : `Request failed (${res.status})`
+    let message: string | null = null
+    const text = await res.text().catch(() => "")
+    if (text) {
+      try {
+        const parsed = JSON.parse(text) as { error?: unknown; message?: unknown }
+        if (parsed && typeof parsed === "object") {
+          if (typeof parsed.error === "string" && parsed.error.trim()) {
+            message = parsed.error
+          } else if (typeof parsed.message === "string" && parsed.message.trim()) {
+            message = parsed.message
+          }
+        }
+      } catch {
+        // Non-JSON error body; fall back to HTTP status text below.
+      }
+    }
+    throw new Error(message ?? fallback)
+  }
+
   if (!res.body) throw new Error("readNdjson: response has no body")
   const reader = res.body.getReader()
   const decoder = new TextDecoder()
@@ -57,19 +80,26 @@ export async function readNdjson(res: Response, onEvent: (event: NdjsonEvent) =>
     }
   }
 
+  function drainLines(): void {
+    let newlineIdx = buffer.indexOf("\n")
+    while (newlineIdx >= 0) {
+      handleLine(buffer.slice(0, newlineIdx))
+      buffer = buffer.slice(newlineIdx + 1)
+      newlineIdx = buffer.indexOf("\n")
+    }
+  }
+
   for (;;) {
     const { done, value } = await reader.read()
     if (value) {
       buffer += decoder.decode(value, { stream: true })
-      let newlineIdx = buffer.indexOf("\n")
-      while (newlineIdx >= 0) {
-        handleLine(buffer.slice(0, newlineIdx))
-        buffer = buffer.slice(newlineIdx + 1)
-        newlineIdx = buffer.indexOf("\n")
-      }
+      drainLines()
     }
     if (done) break
   }
+  // Flush any buffered trailing UTF-8 bytes before processing the final line.
+  buffer += decoder.decode()
+  drainLines()
   if (buffer.length > 0) handleLine(buffer)
 
   if (errorMessage != null) throw new Error(errorMessage)

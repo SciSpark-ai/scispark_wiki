@@ -5,12 +5,40 @@ export interface VizFilters {
   types: string[] // empty = all types
   tags: string[] // empty = all; match = page has ANY selected tag
   yearRange: { min: number | null; max: number | null } // applies only to pages with a derivable year
+  projectId?: string | null // null/undefined = all directions; set = page belongs to this project
 }
 
-export const EMPTY_FILTERS: VizFilters = { types: [], tags: [], yearRange: { min: null, max: null } }
+export const EMPTY_FILTERS: VizFilters = {
+  types: [],
+  tags: [],
+  yearRange: { min: null, max: null },
+  projectId: null,
+}
+
+function normalizedProjectId(projectId?: string | null): string | null {
+  if (typeof projectId !== "string") return null
+  const trimmed = projectId.trim()
+  return trimmed.length > 0 ? trimmed : null
+}
+
+/** Shared project-membership predicate matching `src/lib/chat/orchestrator.ts`. */
+export function pageBelongsToProject(page: WikiPage, projectId: string): boolean {
+  const projects = page.frontmatter.projects
+  return (
+    Array.isArray(projects) &&
+    projects.every((value) => typeof value === "string") &&
+    projects.includes(projectId)
+  )
+}
 
 export function isEmptyFilters(f: VizFilters): boolean {
-  return f.types.length === 0 && f.tags.length === 0 && f.yearRange.min === null && f.yearRange.max === null
+  return (
+    f.types.length === 0 &&
+    f.tags.length === 0 &&
+    f.yearRange.min === null &&
+    f.yearRange.max === null &&
+    normalizedProjectId(f.projectId) === null
+  )
 }
 
 /**
@@ -29,6 +57,9 @@ export function pageYear(page: WikiPage): number | null {
 }
 
 function matchesFilters(page: WikiPage, filters: VizFilters): boolean {
+  const projectId = normalizedProjectId(filters.projectId)
+  if (projectId !== null && !pageBelongsToProject(page, projectId)) return false
+
   if (filters.types.length > 0 && !filters.types.includes(page.frontmatter.type)) return false
 
   if (filters.tags.length > 0) {

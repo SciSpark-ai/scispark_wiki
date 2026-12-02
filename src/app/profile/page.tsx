@@ -4,6 +4,7 @@ import Link from "next/link"
 import { useEffect, useRef, useState, type ChangeEvent } from "react"
 import { Camera, Pencil, RotateCcw, UserRound, X } from "lucide-react"
 import { PageHeader } from "@/components/ui/PageHeader"
+import { COMPANION_CLEARANCE } from "@/components/layout/companion-clearance"
 import { loadUserProfile, updateUserProfileRemote } from "@/lib/usermodel/profile-client"
 import type { EditableUserProfile, UserProfileDetail } from "@/lib/usermodel/profile"
 import { useUserStore } from "@/stores/user-store"
@@ -72,10 +73,10 @@ function Avatar({ profile }: { profile: EditableUserProfile }) {
     <img
       src={profile.avatarDataUrl}
       alt={`${profile.name || "User"} profile`}
-      className={`${dimensions} rounded-full object-cover ring-4 ring-white`}
+      className={`${dimensions} rounded-full object-cover ring-4 ring-page-bg`}
     />
   ) : (
-    <span className={`${dimensions} flex items-center justify-center rounded-full bg-orange font-medium text-on-accent ring-4 ring-white`}>
+    <span className={`${dimensions} flex items-center justify-center rounded-full bg-orange font-medium text-on-accent ring-4 ring-page-bg`}>
       {avatarInitial(profile.name)}
     </span>
   )
@@ -230,7 +231,7 @@ export default function ProfilePage() {
   const hasChanges = !sameProfile(profile, draft)
 
   return (
-    <div className="p-7 pb-12">
+    <div className={`p-7 ${COMPANION_CLEARANCE}`}>
       <PageHeader title="Profile" />
 
       <section className="relative mt-6 overflow-hidden rounded-[20px] border border-border-warm/40 bg-light-surface">
@@ -268,7 +269,7 @@ export default function ProfilePage() {
                   value={draft.name}
                   onChange={(event) => changeField("name", event.target.value)}
                   maxLength={100}
-                  className="w-full max-w-[420px] rounded-[10px] border border-border-warm bg-white px-3 py-2 text-[16px] text-espresso outline-none focus:border-orange"
+                  className="w-full max-w-[420px] rounded-[10px] border border-border-warm bg-page-bg px-3 py-2 text-[16px] text-espresso outline-none focus:border-orange"
                 />
               </div>
             ) : (
@@ -306,7 +307,7 @@ export default function ProfilePage() {
                   onChange={(event) => changeField(field.key, event.target.value)}
                   placeholder={field.placeholder}
                   rows={field.key === "topics" ? 4 : 3}
-                  className="w-full resize-y rounded-[12px] border border-border-warm bg-white px-3.5 py-3 text-[14px] leading-relaxed text-espresso outline-none placeholder:text-muted-text focus:border-orange"
+                  className="w-full resize-y rounded-[12px] border border-border-warm bg-page-bg px-3.5 py-3 text-[14px] leading-relaxed text-espresso outline-none placeholder:text-muted-text focus:border-orange"
                 />
               ) : (
                 <p className="whitespace-pre-line text-[14px] leading-relaxed text-espresso">
@@ -327,7 +328,7 @@ export default function ProfilePage() {
       </section>
 
       {(error || notice) && (
-        <div className={`mt-4 rounded-[12px] border px-4 py-3 text-[13px] ${error ? "border-red-200 bg-red-50 text-red-800" : "border-border-warm bg-card-surface text-espresso"}`} role={error ? "alert" : "status"}>
+        <div className={`mt-4 rounded-[12px] border px-4 py-3 text-[13px] ${error ? "border-accent-ink/40 bg-card-surface text-accent-ink" : "border-border-warm bg-card-surface text-espresso"}`} role={error ? "alert" : "status"}>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <span>{error ?? notice}</span>
             {error?.includes("Reload") && (
@@ -340,7 +341,7 @@ export default function ProfilePage() {
       )}
 
       {editing && (
-        <div className="sticky bottom-4 mt-5 flex justify-end gap-3 rounded-[16px] border border-border-warm bg-light-surface/95 p-3 shadow-sm backdrop-blur">
+        <div className="sticky bottom-4 mt-5 mr-16 flex justify-end gap-3 rounded-[16px] border border-border-warm bg-light-surface/95 p-3 shadow-sm backdrop-blur">
           <button type="button" onClick={cancelEditing} disabled={saving} className="rounded-pill px-5 py-2.5 text-[14px] font-medium text-espresso hover:bg-card-surface disabled:opacity-50">Cancel</button>
           <button type="button" onClick={() => void saveProfile()} disabled={saving || !hasChanges || !draft.name.trim() || !draft.role.trim() || !draft.fields.trim()} className="rounded-pill bg-orange px-5 py-2.5 text-[14px] font-medium text-on-accent hover:bg-orange/90 disabled:opacity-45">
             {saving ? "Saving…" : "Save changes"}

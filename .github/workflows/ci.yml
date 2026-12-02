@@ -60,6 +60,20 @@ jobs:
         run: npm run e2e -- e2e/first-run-setup.spec.ts
       - name: Navigation and chat smoke
         run: npm run e2e -- e2e/chat-start.spec.ts e2e/streaming.spec.ts
+      - name: Modular production acceptance
+        run: npm run e2e -- e2e/tools-library.spec.ts e2e/tool-choice.spec.ts e2e/tool-background.spec.ts e2e/tool-restart.spec.ts e2e/tool-profile-isolation.spec.ts e2e/tool-review.spec.ts
+        env:
+          SCISPARK_E2E_ARTIFACT_DIR: ${{ runner.temp }}/scispark-modular-evidence
+      - name: Existing research workflows
+        run: npm run e2e -- e2e/paper-chat-context.spec.ts e2e/selection-sparky.spec.ts e2e/chat-markdown.spec.ts e2e/feed-background.spec.ts e2e/literature-review.spec.ts e2e/review-restart.spec.ts
+      - name: Retain modular evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: modular-acceptance
+          path: ${{ runner.temp }}/scispark-modular-evidence/
+          retention-days: 7
+          if-no-files-found: ignore
       - name: Retain browser diagnostics
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -70,3 +84,42 @@ jobs:
             test-results/
           retention-days: 7
           if-no-files-found: ignore
+
+  command-isolation:
+    name: Real command isolation (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.3.0'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y bubblewrap socat ripgrep perl
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          if [ -f /etc/apparmor.d/bwrap-userns-restrict ]; then
+            sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict || true
+          fi
+      - name: Probe real worker and retain unavailable evidence
+        run: npx vitest run src/lib/extensions/__tests__/sandbox-platform.test.ts --reporter=verbose --silent=false
+        env:
+          SCISPARK_SANDBOX_PLATFORM: '1'
+          SCISPARK_SANDBOX_REQUIRE_READY: ${{ runner.os == 'Linux' && '1' || '0' }}
+          SCISPARK_SANDBOX_EVIDENCE: ${{ runner.temp }}/sandbox-evidence.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: always()
+        with:
+          name: sandbox-evidence-${{ matrix.os }}
+          path: ${{ runner.temp }}/sandbox-evidence.json
+          retention-days: 7

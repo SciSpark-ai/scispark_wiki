@@ -273,6 +273,48 @@ export function selectTopicCandidates(perDiscipline: DisciplineBuckets[]): Topic
  * asc, capped at MAX_LEADERBOARD_TOPICS per discipline. Keep the combined
  * ordering so All fields can show its top ten without discarding other fields.
  */
+/**
+ * Thresholds for rejecting OpenAlex bulk-reclassification / backfill spikes
+ * (e.g. a single topic jumping +10,640% to 49,544 papers in one 14-day window).
+ */
+export const BACKFILL_SPIKE_MIN_RECENT_COUNT = 2000
+export const BACKFILL_SPIKE_MAX_GROWTH = 10
+export const BACKFILL_SHARE_TAKEOVER_MIN_RECENT = 200
+export const BACKFILL_SHARE_TAKEOVER_RECENT = 0.25
+export const BACKFILL_SHARE_TAKEOVER_PRIOR = 0.02
+
+/**
+ * True when a topic's two-week change exhibits an OpenAlex bulk-reindexing /
+ * backfill artifact rather than genuine research momentum:
+ *   1. Thousands of works (`>= 2000`) appearing in one fortnight with >1,000%
+ *      growth (`growth > 10`) or an unmeasured/tiny prior (`growth === null`).
+ *   2. A single topic suddenly claiming >25% of an entire discipline's
+ *      fortnightly volume when it was <2% the fortnight before (with real
+ *      volume `>= 200`, preventing false positives on tiny test corpora).
+ */
+export function isOpenAlexBackfillSpike(params: {
+  recentCount: number
+  recentShare: number
+  priorShare: number
+  growth: number | null
+}): boolean {
+  const { recentCount, recentShare, priorShare, growth } = params
+  if (
+    recentCount >= BACKFILL_SPIKE_MIN_RECENT_COUNT &&
+    (growth === null || growth > BACKFILL_SPIKE_MAX_GROWTH)
+  ) {
+    return true
+  }
+  if (
+    recentCount >= BACKFILL_SHARE_TAKEOVER_MIN_RECENT &&
+    recentShare > BACKFILL_SHARE_TAKEOVER_RECENT &&
+    priorShare < BACKFILL_SHARE_TAKEOVER_PRIOR
+  ) {
+    return true
+  }
+  return false
+}
+
 export function rankHeatingTopics(
   perDiscipline: DisciplineBuckets[],
   priorCounts: Map<string, number>,
@@ -296,6 +338,9 @@ export function rankHeatingTopics(
     // → a real figure. Neither divides, so neither can produce NaN/Infinity or
     // a noise-driven percentage, and neither needs the prior corpus total.
     if (priorCount < MIN_PRIOR_COUNT) {
+      if (isOpenAlexBackfillSpike({ recentCount: candidate.recentCount, recentShare, priorShare: 0, growth: null })) {
+        continue
+      }
       ranked.push({ ...candidate, priorCount, recentShare, priorShare: 0, growth: null })
       continue
     }
@@ -303,13 +348,17 @@ export function rankHeatingTopics(
     const totalPrior = totals?.prior
     if (!isMeasuredSize(totalPrior)) continue
     const priorShare = priorCount / totalPrior
+    const growth = (recentShare - priorShare) / priorShare
+    if (isOpenAlexBackfillSpike({ recentCount: candidate.recentCount, recentShare, priorShare, growth })) {
+      continue
+    }
 
     ranked.push({
       ...candidate,
       priorCount,
       recentShare,
       priorShare,
-      growth: (recentShare - priorShare) / priorShare,
+      growth,
     })
   }
 

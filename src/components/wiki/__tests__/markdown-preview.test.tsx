@@ -60,3 +60,69 @@ describe("renderMarkdown block keys", () => {
     expect(html).toContain("<li>item</li>")
   })
 })
+
+describe("renderMarkdown tables, links & inline math", () => {
+  it("parses a table immediately following a paragraph without a blank line", () => {
+    const md = [
+      "Summary of results:",
+      "| Model | Score |",
+      "| --- | --- |",
+      "| ResNet | 91.2% |",
+    ].join("\n")
+    const html = renderToStaticMarkup(<>{renderMarkdown(md)}</>)
+    expect(html).toContain("<p class=")
+    expect(html).toContain("Summary of results:")
+    expect(html).toContain("<table")
+    expect(html).toContain("ResNet")
+    expect(html).toContain("91.2%")
+    expect(html).not.toContain("Summary of results: | Model")
+  })
+
+  it("does not hang on non-table lines starting with a pipe", () => {
+    const html = renderToStaticMarkup(<>{renderMarkdown("Equation:\n|x| = 5")}</>)
+    expect(html).toContain("|x| = 5")
+    expect(html).not.toContain("<table")
+  })
+
+  it("renders tables responsively without forced min-w-[640px] overflow", () => {
+    const md = "| Col A | Col B |\n| --- | --- |\n| 1 | 2 |"
+    const html = renderToStaticMarkup(<>{renderMarkdown(md)}</>)
+    expect(html).toContain("overflow-x-auto")
+    expect(html).toContain("w-full")
+    expect(html).not.toContain("min-w-[640px]")
+  })
+
+  it("handles parenthesized URLs cleanly in markdown links", () => {
+    const md = "See (also [Foo](https://en.wikipedia.org/wiki/Foo_(bar))) and [Nested](https://example.com/a_(b_(c)))."
+    const html = renderToStaticMarkup(<>{renderMarkdown(md)}</>)
+    expect(html).toContain('href="https://en.wikipedia.org/wiki/Foo_(bar)"')
+    expect(html).toContain('href="https://example.com/a_(b_(c))"')
+    expect(html).toContain(">Foo</a>)")
+    expect(html).toContain(">Nested</a>.")
+
+    // links: false (ChatMarkdown) strips the parenthesized URL cleanly without leaving stray ')'
+    const noLinks = renderToStaticMarkup(<>{renderMarkdown("Check [Foo](https://en.wikipedia.org/wiki/Foo_(bar)).", { links: false })}</>)
+    expect(noLinks).toContain("Check Foo.")
+    expect(noLinks).not.toContain("<a")
+    expect(noLinks).not.toContain(")")
+  })
+
+  it("does not turn inline * math/multiplication into italic spans while preserving real italics", () => {
+    const mathHtml = renderToStaticMarkup(
+      <>{renderMarkdown("Compute 2 * 3 * 4, a * b, a * b + c * d, 2*3*4, 2*(x + 1) + 3*(y + 1), 2 ** 3 ** 4, and p < 0.05* vs p < 0.01*.")}</>,
+    )
+    expect(mathHtml).not.toContain("<em>")
+    expect(mathHtml).not.toContain("<strong>")
+    expect(mathHtml).toContain("2 * 3 * 4")
+    expect(mathHtml).toContain("a * b")
+    expect(mathHtml).toContain("2*(x + 1) + 3*(y + 1)")
+
+    const emphasisHtml = renderToStaticMarkup(
+      <>{renderMarkdown("Here (*p* < 0.05), *italic phrase*, *multiply 2 * 3 here*, and **2 * 3** work.")}</>,
+    )
+    expect(emphasisHtml).toContain("(<em>p</em> &lt; 0.05)")
+    expect(emphasisHtml).toContain("<em>italic phrase</em>")
+    expect(emphasisHtml).toContain("<em>multiply 2 * 3 here</em>")
+    expect(emphasisHtml).toContain("<strong>2 * 3</strong>")
+  })
+})

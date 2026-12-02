@@ -33,12 +33,19 @@ async function bundleFrom(files: Record<string, [Frontmatter, string]>) {
 
 describe("EMPTY_FILTERS / isEmptyFilters", () => {
   it("EMPTY_FILTERS is the canonical empty shape", () => {
-    expect(EMPTY_FILTERS).toEqual({ types: [], tags: [], yearRange: { min: null, max: null } })
+    expect(EMPTY_FILTERS).toEqual({
+      types: [],
+      tags: [],
+      yearRange: { min: null, max: null },
+      projectId: null,
+    })
   })
 
   it("isEmptyFilters is true for EMPTY_FILTERS and equivalent shapes", () => {
     expect(isEmptyFilters(EMPTY_FILTERS)).toBe(true)
     expect(isEmptyFilters({ types: [], tags: [], yearRange: { min: null, max: null } })).toBe(true)
+    expect(isEmptyFilters({ types: [], tags: [], yearRange: { min: null, max: null }, projectId: null })).toBe(true)
+    expect(isEmptyFilters({ types: [], tags: [], yearRange: { min: null, max: null }, projectId: "   " })).toBe(true)
   })
 
   it("isEmptyFilters is false when any dimension is set", () => {
@@ -46,6 +53,7 @@ describe("EMPTY_FILTERS / isEmptyFilters", () => {
     expect(isEmptyFilters({ types: [], tags: ["nlp"], yearRange: { min: null, max: null } })).toBe(false)
     expect(isEmptyFilters({ types: [], tags: [], yearRange: { min: 2020, max: null } })).toBe(false)
     expect(isEmptyFilters({ types: [], tags: [], yearRange: { min: null, max: 2020 } })).toBe(false)
+    expect(isEmptyFilters({ types: [], tags: [], yearRange: { min: null, max: null }, projectId: "proj-a" })).toBe(false)
   })
 })
 
@@ -164,6 +172,37 @@ describe("filterBundle — links & errors", () => {
     })
     const filtered = filterBundle(bundle, { ...EMPTY_FILTERS, types: ["paper"] })
     expect(filtered.links).toEqual([{ from: "wiki/papers/p1", to: "wiki/papers/p2" }])
+  })
+})
+
+describe("filterBundle — project / direction filter", () => {
+  it("keeps only pages whose frontmatter.projects contains projectId and prunes cross-project links", async () => {
+    const bundle = await bundleFrom({
+      "wiki/papers/p1.md": [fm("paper", "P1", { projects: ["proj-a", "proj-b"] }), "Links to [[c1]] and [[p2]]."],
+      "wiki/concepts/c1.md": [fm("concept", "C1", { projects: ["proj-a"] }), "x"],
+      "wiki/papers/p2.md": [fm("paper", "P2", { projects: ["proj-b"] }), "x"],
+      "wiki/papers/p3.md": [fm("paper", "P3"), "x"],
+      "wiki/notes/bad.md": [fm("note", "Bad", { projects: [123, "proj-a"] as unknown as string[] }), "x"],
+    })
+    const filtered = filterBundle(bundle, { ...EMPTY_FILTERS, projectId: "proj-a" })
+    expect([...filtered.pages.keys()].sort()).toEqual(["wiki/concepts/c1", "wiki/papers/p1"])
+    expect(filtered.links).toEqual([{ from: "wiki/papers/p1", to: "wiki/concepts/c1" }])
+    expect(filtered.errors).toBe(bundle.errors)
+  })
+
+  it("combines projectId with type, tag, and year predicates via AND", async () => {
+    const bundle = await bundleFrom({
+      "wiki/papers/match.md": [fm("paper", "Match", { year: 2024, tags: ["nlp"], projects: ["proj-a"] }), "x"],
+      "wiki/papers/other-proj.md": [fm("paper", "Other", { year: 2024, tags: ["nlp"], projects: ["proj-b"] }), "x"],
+      "wiki/concepts/wrong-type.md": [fm("concept", "Wrong", { year: 2024, tags: ["nlp"], projects: ["proj-a"] }), "x"],
+    })
+    const filtered = filterBundle(bundle, {
+      types: ["paper"],
+      tags: ["nlp"],
+      yearRange: { min: 2020, max: 2025 },
+      projectId: "proj-a",
+    })
+    expect([...filtered.pages.keys()]).toEqual(["wiki/papers/match"])
   })
 })
 

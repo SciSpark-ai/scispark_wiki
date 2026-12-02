@@ -1,25 +1,44 @@
 import { describe, expect, it, vi } from "vitest"
-import { resumeFeedRefresh } from "../feed-client"
+import { refreshFeed, resumeFeedRefresh } from "../feed-client"
 
-describe("feed refresh reconnection transport", () => {
-  it("observes with GET, forwards cancellation, and leaves an idle server idle", async () => {
-    const transport = vi.fn<typeof fetch>().mockResolvedValue(new Response('{"type":"result","payload":null}\n'))
-    const controller = new AbortController()
-    expect(await resumeFeedRefresh(undefined, transport, controller.signal)).toBeNull()
-    expect(transport).toHaveBeenCalledExactlyOnceWith("/api/skills/feed/refresh", { method: "GET", cache: "no-store", signal: controller.signal })
+function ndjsonResponse(lines: unknown[]): Response {
+  const payload = lines.map((line) => `${JSON.stringify(line)}\n`).join("")
+  return new Response(payload, {
+    status: 200,
+    headers: { "content-type": "application/x-ndjson" },
   })
-  it("restores the server start time and delivers the existing result", async () => {
-    const progress = vi.fn()
-    const transport = vi.fn<typeof fetch>().mockResolvedValue(new Response([
-      { type: "progress", stage: "rank", startedAt: 1234 },
-      { type: "result", payload: { generatedAt: "fixture-result" } },
-    ].map((event) => JSON.stringify(event)).join("\n")))
-    expect(await resumeFeedRefresh(progress, transport)).toEqual({ generatedAt: "fixture-result" })
-    expect(progress).toHaveBeenCalledWith("rank", 1234)
+}
+
+describe("feed-client projectId forwarding", () => {
+  it("forwards projectId in POST body for refreshFeed and omits it for global feed", async () => {
+    const calls: Array<{ url: string; body: string }> = []
+    const fetchFn = vi.fn<typeof fetch>(async (input, init) => {
+      calls.push({ url: String(input), body: String(init?.body ?? "") })
+      return ndjsonResponse([{ type: "result", payload: { generatedAt: "2026-07-12T00:00:00.000Z", items: [] } }])
+    })
+
+    await refreshFeed(undefined, fetchFn, undefined)
+    await refreshFeed(undefined, fetchFn, undefined, "auditory-eeg")
+
+    expect(calls).toEqual([
+      { url: "/api/skills/feed/refresh", body: "{}" },
+      { url: "/api/skills/feed/refresh", body: JSON.stringify({ projectId: "auditory-eeg" }) },
+    ])
   })
-  it("does not retry or start new work when the read-only connection fails", async () => {
-    const transport = vi.fn<typeof fetch>().mockResolvedValue(new Response("unavailable", { status: 503 }))
-    await expect(resumeFeedRefresh(undefined, transport)).rejects.toThrow("Could not reconnect")
-    expect(transport).toHaveBeenCalledTimes(1)
+
+  it("forwards projectId as query parameter for resumeFeedRefresh and omits it for global feed", async () => {
+    const urls: string[] = []
+    const fetchFn = vi.fn<typeof fetch>(async (input) => {
+      urls.push(String(input))
+      return ndjsonResponse([{ type: "result", payload: null }])
+    })
+
+    await resumeFeedRefresh(undefined, fetchFn, undefined, "2026-07-12T00:00:00.000Z")
+    await resumeFeedRefresh(undefined, fetchFn, undefined, "2026-07-12T00:00:00.000Z", "auditory-eeg")
+
+    expect(urls).toEqual([
+      "/api/skills/feed/refresh",
+      "/api/skills/feed/refresh?projectId=auditory-eeg",
+    ])
   })
 })

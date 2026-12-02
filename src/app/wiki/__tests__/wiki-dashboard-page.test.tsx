@@ -5,12 +5,16 @@ import { act } from "react"
 import type { Bundle } from "@/lib/vault/bundle"
 import type { Frontmatter, WikiPage } from "@/lib/vault/types"
 
+import type { ProjectSummary } from "@/lib/projects/types"
+
 const loadBundleMock = vi.fn()
 const reviewCountMock = vi.fn()
+const listProjectsMock = vi.fn()
+const replaceMock = vi.fn()
 let searchParamsValue = new URLSearchParams()
 
 vi.mock("next/navigation", () => ({
-  useRouter: () => ({ push: vi.fn() }),
+  useRouter: () => ({ push: vi.fn(), replace: replaceMock }),
   useSearchParams: () => searchParamsValue,
 }))
 vi.mock("@/lib/vault/get-vault", () => ({ getOpenVault: async () => ({}) }))
@@ -19,6 +23,9 @@ vi.mock("@/lib/vault/bundle", () => ({
 }))
 vi.mock("@/lib/wiki/review-queue", () => ({
   reviewCount: (...args: unknown[]) => reviewCountMock(...args),
+}))
+vi.mock("@/lib/projects/client", () => ({
+  listProjectsRemote: () => listProjectsMock(),
 }))
 
 import WikiIndexPage from "../page"
@@ -87,6 +94,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   searchParamsValue = new URLSearchParams()
   reviewCountMock.mockResolvedValue(3)
+  listProjectsMock.mockResolvedValue([] as ProjectSummary[])
 })
 
 describe("WikiIndexPage — dashboard default view (SP3 task 3)", () => {
@@ -222,5 +230,111 @@ describe("WikiIndexPage — drilldown reset on view change (review finding)", ()
 
     act(() => root.unmount())
     container.remove()
+  })
+})
+
+describe("WikiIndexPage — project / direction filtering (Pack 3B)", () => {
+  const sampleProjects: ProjectSummary[] = [
+    {
+      id: "proj-sparse",
+      title: "Sparse Attention",
+      description: "",
+      instructions: "",
+      revision: "r1",
+      createdAt: "2026-07-01",
+      updatedAt: "2026-07-01",
+      members: [],
+      conversations: [],
+      counts: { members: 2, papers: 1, notes: 0, conversations: 0 },
+    },
+    {
+      id: "proj-empty",
+      title: "New Direction",
+      description: "",
+      instructions: "",
+      revision: "r2",
+      createdAt: "2026-07-01",
+      updatedAt: "2026-07-01",
+      members: [],
+      conversations: [],
+      counts: { members: 0, papers: 0, notes: 0, conversations: 0 },
+    },
+  ]
+
+  function multiTrackBundle(): Bundle {
+    return bundleFromPages([
+      {
+        id: "wiki/papers/sparse-paper",
+        frontmatter: fm("paper", "Sparse Paper", { status: "ingested", updated: "2026-07-20", projects: ["proj-sparse"] }),
+      },
+      {
+        id: "wiki/concepts/sparse-concept",
+        frontmatter: fm("concept", "Sparse Concept", { updated: "2026-07-19", projects: ["proj-sparse"] }),
+      },
+      {
+        id: "wiki/papers/other-paper",
+        frontmatter: fm("paper", "Other Paper", { status: "saved", updated: "2026-07-18" }),
+      },
+    ])
+  }
+
+  it("reads initial ?project= param, filters shelves/sections, and switches back to All", async () => {
+    searchParamsValue = new URLSearchParams("project=proj-sparse")
+    listProjectsMock.mockResolvedValue(sampleProjects)
+    loadBundleMock.mockResolvedValue(multiTrackBundle())
+
+    const { container, cleanup } = await renderPage()
+
+    const directionGroup = container.querySelector('[aria-label="Filter wiki by research direction"]')!
+    expect(directionGroup).not.toBeNull()
+    expect(container.textContent).toContain("Sparse Paper")
+    expect(container.textContent).toContain("Sparse Concept")
+    expect(container.textContent).not.toContain("Other Paper")
+
+    const allButton = Array.from(directionGroup.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "All",
+    )!
+    act(() => {
+      allButton.click()
+    })
+    expect(replaceMock).toHaveBeenCalledWith("/wiki")
+    expect(container.textContent).toContain("Sparse Paper")
+    expect(container.textContent).toContain("Other Paper")
+
+    cleanup()
+  })
+
+  it("switches to a project track via pills and handles empty tracks with Show all pages recovery", async () => {
+    listProjectsMock.mockResolvedValue(sampleProjects)
+    loadBundleMock.mockResolvedValue(multiTrackBundle())
+
+    const { container, cleanup } = await renderPage()
+    expect(container.textContent).toContain("Other Paper")
+
+    clickByText(container, "Sparse Attention")
+    expect(replaceMock).toHaveBeenCalledWith("/wiki?project=proj-sparse")
+    expect(container.textContent).toContain("Sparse Paper")
+    expect(container.textContent).not.toContain("Other Paper")
+
+    clickByText(container, "New Direction")
+    expect(replaceMock).toHaveBeenCalledWith("/wiki?project=proj-empty")
+    expect(container.textContent).toContain("No pages in this direction yet")
+
+    clickByText(container, "Show all pages")
+    expect(container.textContent).toContain("Other Paper")
+
+    cleanup()
+  })
+
+  it("fails soft when listProjectsRemote rejects without hiding the dashboard", async () => {
+    listProjectsMock.mockRejectedValue(new Error("network down"))
+    loadBundleMock.mockResolvedValue(smallBundle())
+
+    const { container, cleanup } = await renderPage()
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    expect(container.querySelector('[aria-label="Filter wiki by research direction"]')).toBeNull()
+    expect(container.textContent).toContain("Saved Paper One")
+
+    cleanup()
   })
 })

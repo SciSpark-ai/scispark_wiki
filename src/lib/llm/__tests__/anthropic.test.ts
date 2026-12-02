@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest"
 import { AnthropicProvider } from "../providers/anthropic"
-import { LLMAuthError, LLMBadRequestError, LLMRateLimitError, LLMTransientError } from "../types"
+import { LLMError, LLMAuthError, LLMBadRequestError, LLMRateLimitError, LLMTransientError, isRetryable } from "../types"
 
 function fakeFetch(status: number, body: unknown, responseHeaders?: Record<string, string>): { fn: typeof fetch; captured: { url?: string; init?: RequestInit } } {
   const captured: { url?: string; init?: RequestInit } = {}
@@ -140,6 +140,68 @@ describe("AnthropicProvider", () => {
       messages: [{ role: "user", content: "hi" }],
     })
     expect(result.usage.reported).toBe(false)
+  })
+
+  it("folds leading assistant messages into system so messages start with a user turn", async () => {
+    const { fn, captured } = fakeFetch(200, OK_MESSAGE)
+    await new AnthropicProvider("sk-test", fn).complete("claude-haiku-4-5", {
+      messages: [
+        { role: "system", content: "be brief" },
+        { role: "assistant", content: "Welcome!" },
+        { role: "user", content: "hi" },
+      ],
+    })
+    const sent = JSON.parse(String(captured.init?.body))
+    expect(sent.messages).toEqual([{ role: "user", content: "hi" }])
+    expect(sent.system).toContain("be brief")
+    expect(sent.system).toContain("Welcome!")
+  })
+
+  it("sanitizes output_config.format.schema while preserving property names and additionalProperties", async () => {
+    const { fn, captured } = fakeFetch(200, { ...OK_MESSAGE, content: [{ type: "text", text: '{"pattern":"abc"}' }] })
+    await new AnthropicProvider("sk-test", fn).complete("claude-haiku-4-5", {
+      messages: [{ role: "user", content: "extract" }],
+      jsonSchema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: {
+          pattern: { type: "string", minLength: 1, maxLength: 50, pattern: "^[a-z]+$" },
+          score: { type: "number", minimum: 0, maximum: 10 },
+          tags: { type: "array", minItems: 1, maxItems: 5, items: { type: "string" } },
+        },
+        required: ["pattern"],
+        additionalProperties: false,
+      },
+    })
+    const sent = JSON.parse(String(captured.init?.body))
+    const wire = sent.output_config.format.schema
+    expect(wire).not.toHaveProperty("$schema")
+    expect(wire.additionalProperties).toBe(false)
+    expect(wire.properties.pattern).toEqual({ type: "string" })
+    expect(wire.properties.score).toEqual({ type: "number" })
+    expect(wire.properties.tags).toEqual({ type: "array", items: { type: "string" } })
+  })
+
+  it("wires req.signal and maps caller cancellation to non-retryable LLMError", async () => {
+    const preAborted = new AbortController()
+    preAborted.abort()
+    let called = false
+    const provider = new AnthropicProvider("sk-test", (async () => { called = true; return new Response("{}") }) as typeof fetch)
+    await expect(provider.complete("claude-haiku-4-5", { messages: [{ role: "user", content: "hi" }], signal: preAborted.signal }))
+      .rejects.toThrow(/cancelled/i)
+    expect(called).toBe(false)
+
+    const midFlight = new AbortController()
+    const hangingFetch = ((_url: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true })
+        queueMicrotask(() => midFlight.abort())
+      })) as typeof fetch
+    const err = await new AnthropicProvider("sk-test", hangingFetch, 10_000)
+      .complete("claude-haiku-4-5", { messages: [{ role: "user", content: "hi" }], signal: midFlight.signal })
+      .catch((e) => e)
+    expect(err).toBeInstanceOf(LLMError)
+    expect(isRetryable(err)).toBe(false)
   })
 
 })

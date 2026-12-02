@@ -3,7 +3,7 @@
 import type { MouseEvent, ReactNode } from "react"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
-import { hasInAppHistory } from "@/lib/ui/nav-history"
+import { hasInAppHistory, recordBackNavigation } from "@/lib/ui/nav-history"
 import { cn } from "./cn"
 
 export interface BackLinkProps {
@@ -39,6 +39,7 @@ export function BackLink({ fallbackHref = "/", children = "Back", className }: B
     // No in-app history: let the anchor navigate to fallbackHref normally.
     if (!hasInAppHistory()) return
     e.preventDefault()
+    recordBackNavigation()
     router.back()
   }
 

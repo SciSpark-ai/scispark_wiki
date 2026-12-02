@@ -27,6 +27,31 @@ export interface FeedPreferenceMemory {
   paperKey: string; title: string; abstract: string; topics: string[]
   reason: FeedbackEntry["reason"]; note: string; guidance: string; at: string
   preference: FeedbackPreference
+  /** Origin of this memory: explicit Sparky vote/note or implicit saved/read library signal. */
+  source?: "feedback" | "library"
+}
+
+export interface SavedLibraryPaper {
+  paperKey: string
+  title: string
+  abstract?: string
+  venue?: string
+  topics: string[]
+  /** ISO timestamp of the latest save/ingest/reading signal for this paper. */
+  at: string
+  engagement: "saved" | "ingested" | "highlighted" | "asked"
+  aliases?: string[]
+}
+
+export interface LibraryTasteSummary {
+  topVenues: string[]
+  topTopics: string[]
+  recentPapers: Array<{
+    title: string
+    venue?: string
+    topics: string[]
+    engagement: SavedLibraryPaper["engagement"]
+  }>
 }
 
 const GUIDANCE: Record<FeedbackEntry["reason"], string> = {
@@ -83,4 +108,169 @@ export function selectFeedPreferenceMemory(entries: FeedbackEntry[], preferences
     }
   }
   return selected
+}
+
+const ENGAGEMENT_WEIGHT: Record<SavedLibraryPaper["engagement"], number> = {
+  highlighted: 3,
+  asked: 2.5,
+  ingested: 2,
+  saved: 1,
+}
+
+const LIBRARY_GUIDANCE =
+  "Implicit positive example from the researcher's saved library and reading activity. Favor similar research questions, methods, and scholarly rigor without overriding explicit feedback or profile constraints."
+
+const GENERIC_PREPRINT_VENUES = new Set(["arxiv", "biorxiv", "medrxiv", "preprint"])
+
+/**
+ * Derives bounded positive taste signals from saved/ingested wiki papers and
+ * reader engagement (highlights, reading asks, saves) when `learnFromFeedback`
+ * is enabled. Strictly respects `resetAt`, the 180-day decay horizon, and
+ * explicit-feedback precedence (any paper with active explicit feedback is
+ * handled by explicit feedback alone).
+ */
+export function derivePositiveLibrarySignals(
+  papers: SavedLibraryPaper[],
+  explicitEntries: FeedbackEntry[],
+  preferences: RecommendationPreferences,
+  now: Date,
+  context = "",
+): { memories: FeedPreferenceMemory[]; summary: LibraryTasteSummary | null } {
+  if (!preferences.learnFromFeedback) return { memories: [], summary: null }
+
+  const resetCutoff = preferences.resetAt ? Date.parse(preferences.resetAt) : null
+  const activeExplicitKeys = new Set<string>()
+  for (const entry of explicitEntries) {
+    const at = Date.parse(entry.at)
+    if (!Number.isFinite(at) || at > now.getTime()) continue
+    if (resetCutoff !== null && at <= resetCutoff) continue
+    if (now.getTime() - at > 180 * 86_400_000) continue
+    activeExplicitKeys.add(entry.paperKey.toLowerCase())
+  }
+
+  const deduped = new Map<string, SavedLibraryPaper>()
+  for (const paper of papers) {
+    const key = paper.paperKey.trim()
+    const title = paper.title.trim()
+    if (!key || !title) continue
+    const at = Date.parse(paper.at)
+    if (!Number.isFinite(at) || at > now.getTime()) continue
+    if (resetCutoff !== null && at <= resetCutoff) continue
+    if (now.getTime() - at > 180 * 86_400_000) continue
+
+    const allKeys = [key, ...(paper.aliases ?? [])].map((k) => k.trim().toLowerCase()).filter(Boolean)
+    if (allKeys.some((k) => activeExplicitKeys.has(k))) continue
+
+    const existing = deduped.get(key)
+    if (
+      !existing ||
+      ENGAGEMENT_WEIGHT[paper.engagement] > ENGAGEMENT_WEIGHT[existing.engagement] ||
+      (ENGAGEMENT_WEIGHT[paper.engagement] === ENGAGEMENT_WEIGHT[existing.engagement] && Date.parse(existing.at) < at)
+    ) {
+      deduped.set(key, paper)
+    }
+  }
+
+  const eligible = [...deduped.values()]
+  if (!eligible.length) return { memories: [], summary: null }
+
+  const query = terms(context)
+  const score = (paper: SavedLibraryPaper) => {
+    const overlap = [...terms(`${paper.title} ${paper.abstract ?? ""} ${paper.venue ?? ""} ${paper.topics.join(" ")}`)].filter((word) => query.has(word)).length
+    const recency = 2 ** (-(now.getTime() - Date.parse(paper.at)) / 86_400_000 / 45)
+    return ENGAGEMENT_WEIGHT[paper.engagement] + Math.min(overlap, 6) + recency
+  }
+  eligible.sort((a, b) => score(b) - score(a) || b.at.localeCompare(a.at) || a.paperKey.localeCompare(b.paperKey))
+
+  const venueCounts = new Map<string, number>()
+  const topicCounts = new Map<string, number>()
+  for (const paper of eligible) {
+    const venue = paper.venue?.trim()
+    if (venue && !GENERIC_PREPRINT_VENUES.has(venue.toLowerCase())) {
+      venueCounts.set(venue, (venueCounts.get(venue) ?? 0) + 1)
+    }
+    for (const rawTopic of paper.topics) {
+      const topic = rawTopic.trim().toLowerCase()
+      if (!topic) continue
+      topicCounts.set(topic, (topicCounts.get(topic) ?? 0) + 1)
+    }
+  }
+
+  const topVenues = [...venueCounts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 6)
+    .map(([venue]) => venue.slice(0, 120))
+
+  const topTopics = [...topicCounts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 10)
+    .map(([topic]) => topic.slice(0, 100))
+
+  const recentPapers = eligible.slice(0, 8).map((paper) => ({
+    title: paper.title.trim().slice(0, 240),
+    ...(paper.venue?.trim() ? { venue: paper.venue.trim().slice(0, 120) } : {}),
+    topics: [...new Set(paper.topics.map((t) => t.trim()).filter(Boolean))].slice(0, 5),
+    engagement: paper.engagement,
+  }))
+
+  const memories: FeedPreferenceMemory[] = []
+  let bytes = 2
+  const positivePolicy = feedbackPreference("more_like_this")!
+  for (const paper of eligible) {
+    if (memories.length >= 8) break
+    const engagementLabel =
+      paper.engagement === "highlighted" ? "Highlighted and saved in library"
+      : paper.engagement === "asked" ? "Read and asked questions about in library"
+      : paper.engagement === "ingested" ? "Ingested into research wiki"
+      : "Saved in library"
+    const venue = paper.venue?.trim()
+    const note = venue ? `${engagementLabel} (${venue.slice(0, 120)})` : engagementLabel
+    const memory: FeedPreferenceMemory = {
+      paperKey: paper.paperKey,
+      title: paper.title.trim().slice(0, 300),
+      abstract: paper.abstract?.trim().slice(0, 600) ?? "",
+      topics: [...new Set(paper.topics.map((t) => t.trim()).filter(Boolean))].slice(0, 10),
+      reason: "more_like_this",
+      note,
+      guidance: LIBRARY_GUIDANCE,
+      at: paper.at,
+      preference: positivePolicy,
+      source: "library",
+    }
+    const length = JSON.stringify(memory).length + (memories.length ? 1 : 0)
+    if (bytes + length > 6_000) continue
+    memories.push(memory)
+    bytes += length
+  }
+
+  return {
+    memories,
+    summary: { topVenues, topTopics, recentPapers },
+  }
+}
+
+/**
+ * Merges explicit feedback memories (always prioritized) with bounded implicit
+ * library memories under the shared item and byte caps.
+ */
+export function mergePreferenceMemories(
+  explicitMemories: FeedPreferenceMemory[],
+  libraryMemories: FeedPreferenceMemory[],
+  maxItems = 24,
+  maxBytes = 18_000,
+): FeedPreferenceMemory[] {
+  const merged: FeedPreferenceMemory[] = []
+  const seen = new Set<string>()
+  let size = 2
+  for (const memory of [...explicitMemories, ...libraryMemories]) {
+    if (merged.length >= maxItems) break
+    const key = memory.paperKey.toLowerCase()
+    if (seen.has(key)) continue
+    const length = JSON.stringify(memory).length + (merged.length ? 1 : 0)
+    if (size + length > maxBytes) continue
+    seen.add(key)
+    merged.push(memory)
+    size += length
+  }
+  return merged
 }
