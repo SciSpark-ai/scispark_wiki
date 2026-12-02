@@ -37,12 +37,12 @@ AI features use the connection you configure.
 
 | Feature | What you can do |
 |---|---|
-| **Personalized Feed** | Discover papers around your interests, see why they were recommended, and choose whether feedback informs future recommendations. |
-| **Paper reading and digests** | Read available full text, highlight passages, and generate a digest from the available source material. |
-| **Sparky chat** | Discuss research, ask about the paper you are reading or a selected passage, and return to saved conversations. |
-| **LLM-wiki** | Turn papers and notes into linked knowledge with source references, editable pages, and undoable changes. |
-| **Graph** | Explore relationships, timelines, citations, and collaboration across your saved research. |
-| **Projects and History** | Organize work around a question and revisit conversations, tool runs, results, and changes. |
+| **Personalized Feed & Research Tracks** | Discover papers around your interests with venue-quality scoring and grounded recommendation reasons, switch between your unified feed and per-project Research Tracks, and optionally learn from feedback and your saved/read library. |
+| **Paper reading and digests** | Open available Portable Document Format (PDF) and web full text via an automatic open-access resolution cascade across Unpaywall, OpenAlex, Europe PubMed Central (PMC), and supported scholarly publishers, highlight passages, and generate grounded digests. |
+| **Sparky chat** | Discuss research with dual-source answers combining your saved knowledge base and recent searches, ask about the paper or passage you are reading, jump straight into paper discovery when your vault is empty, and return to saved conversations. |
+| **Large Language Model (LLM) wiki** | Turn papers and notes into linked knowledge with source references, project-scoped filtering, editable pages, and undoable changes. |
+| **Graph & Timeline** | Explore relationships, timelines, citations, and collaboration across your whole vault or filtered to a single project. |
+| **Projects and History** | Organize parallel research directions with dedicated hubs linking directly to each project's Track feed, Wiki, and Graph, and revisit conversations, tool runs, results, and changes in History. |
 
 ### From a paper to your next question
 
@@ -70,13 +70,12 @@ the core workspace; existing profiles retain their built-in tools and saved work
 
 | Built-in tool | Purpose |
 |---|---|
-| **Trending** | Follow topic activity and highly cited papers in the fields you select. |
-| **Find papers** | Search scholarly sources for a research question. |
+| **Trending** | Track multi-discipline topic activity and citation-anomaly-filtered breakout papers inferred from your profile and projects, with cached boards preserved during source outages. |
+| **Find papers** | Search scholarly sources for a research question and bring results directly into your Sparky conversation. |
 | **Deep review** | Turn an approved brief into a cited, versioned literature-review draft. |
-| **Idea Spark** | Develop idea seeds and research proposals from your knowledge base. |
+| **Idea Spark** | Develop idea seeds and research proposals grounded in your knowledge base. |
 
-Enable only what you want. Pin frequently used tools to the sidebar, configure
-model overrides and usage limits, and disable a tool without losing its saved runs.
+Enable only what you want—either from **Tools** or via an inline one-click prompt where a workflow fits (such as an empty-vault chat notice, Trending, or Idea Spark). Pin frequently used tools to the sidebar, configure model overrides and usage limits, and disable a tool without losing its saved runs.
 
 ![Installed research tools: Trending, Find papers, Deep review, and Idea Spark, with pinned shortcuts in the sidebar](docs/assets/readme/tools-installed.png)
 
@@ -85,9 +84,12 @@ model overrides and usage limits, and disable a tool without losing its saved ru
 ### Choose a tool directly or ask Sparky
 
 Open a tool from **Tools**, or describe what you want in Sparky. When your request
-clearly matches one enabled, ready tool, Sparky can start it. When several tools
-fit, it asks which one to use. Naming a tool selects that implementation; if it
-needs setup, Sparky offers setup instead of silently substituting another tool.
+clearly matches one enabled, ready tool, Sparky can start it. When intent is
+ambiguous or several tools fit, Sparky offers explicit inline actions—such as
+**Find papers** or **Discuss in chat**—so you can switch between discovery and
+discussion without leaving the conversation. Naming a tool selects that
+implementation; if it needs setup, Sparky offers setup instead of silently
+substituting another tool.
 
 You can keep several tools for the same purpose—for example, the built-in Deep
 review and an imported literature-review workflow. One chosen tool owns each run;
@@ -138,8 +140,7 @@ work that might consume more usage or duplicate a change.
 
 ## Getting started
 
-Requirements: **Node.js 22.12+**, **npm**, and an API connection or a signed-in
-**Codex / Claude Code CLI** for AI features.
+Requirements: **Node.js 22.12+**, **npm**, and an Application Programming Interface (API) key (**Anthropic**, **OpenAI**, **Google Gemini**, or **OpenRouter**) or a signed-in local **Claude Code** / **Codex** Command Line Interface (CLI) connection for AI features. Local CLI engines automatically pass through local proxy and CLI configuration environment variables.
 
 From your SciSpark source checkout:
 
@@ -179,33 +180,21 @@ The browser is the interface; the local runtime owns storage and AI requests.
 Research is stored as Markdown, source assets, and structured records. Stored
 provider keys are not returned to the browser.
 
-Choose an API provider or a supported local agent connection. Tools inherit your
-selected models unless you configure an override. SciSpark does not silently
-switch providers or fall back from subscription usage to API billing. Subscription
-engines use their account limits; dollar costs are not reported for those calls.
+Choose an API provider (**Anthropic**, **OpenAI**, **Google Gemini**, or **OpenRouter**) or a supported local subscription engine (**Claude Code** or **Codex** CLI). Tools inherit your selected models unless you configure an override. SciSpark does not silently switch providers or fall back from subscription usage to API billing. Subscription engines use their account limits; dollar costs are not reported for those calls.
 
-Local storage does not mean all computation is offline. Your selected scholarly
-sources and model providers receive the requests and context needed for the work
-you run. Feed and search support arXiv, OpenAlex, Semantic Scholar, and PubMed;
-individual tools can have additional connection requirements.
+Local storage does not mean all computation is offline. Your selected scholarly sources and model providers receive the requests and context needed for the work you run. Feed and search support **arXiv**, **OpenAlex**, **Semantic Scholar**, and **PubMed**; full-text resolution adds **Unpaywall**, **Europe PMC**, and supported open-access scholarly publisher hosts through a sandboxed reader relay. Individual tools can have additional connection requirements.
 
 ## Current status
 
-**Developer preview.** The modular workspace implementation has passed its
-recorded offline tests and browser checks, including navigation, profile isolation,
-server restart, tool selection, and saved results.
+**Developer preview.** The core workspace, modular tools runtime, Research Tracks, multi-discipline Trending, dual-source Sparky chat, and open-access reader have passed automated unit tests, Chromium browser end-to-end checks in Continuous Integration (CI), and real-data multi-discipline validation against live scholarly sources and AI connections.
 
-Imported command tools require verified isolation and a prepared environment.
-The actual isolation probe failed on the macOS validation host, so command tools
-such as OpenCite remain unavailable there. Linux and Windows execution, real
-managed installation, and live imported-tool provider/source integrations remain
-unverified. The imported literature-review evidence uses synthetic fixtures; it
-does not establish real research quality.
+Imported command tools require verified operating-system-level isolation and a prepared environment:
 
-See the [validation record](docs/testing/2026-10-05-modular-workspace.md) for exact
-results, remaining gates, and screenshots, and the
-[live-check protocol](docs/testing/modular-workspace-live-check.md) for separate
-integration acceptance.
+- **Linux:** Real command isolation passes end to end in CI on Ubuntu 26.04 (`bubblewrap`, `apply-seccomp` Unix-socket blocking, default-deny filesystem reads, filtered proxy private-address blocking, output/timeout bounds, and process-namespace descendant cleanup). Host prerequisites are `bubblewrap`, `socat`, `ripgrep`, and `perl`; on Ubuntu 24.04+, AppArmor must also permit unprivileged user namespaces for `bubblewrap` and `apply-seccomp`.
+- **macOS:** Seatbelt alone does not provide a verified kernel process-ownership boundary for detached descendants, so imported command tools (such as OpenCite) remain gated off on macOS.
+- **Still unverified:** Windows command isolation, real end-to-end managed toolchain installation, and live imported-tool runs with real provider/source credentials. The imported literature-review evidence currently uses synthetic fixtures and does not establish real research quality.
+
+See the [validation record](docs/testing/2026-10-05-modular-workspace.md) for recorded results, remaining gates, and screenshots, the [live-check protocol](docs/testing/modular-workspace-live-check.md) for separate integration acceptance, and the [CI guide](docs/testing/ci.md) for automated check coverage.
 
 ## Development
 
@@ -233,7 +222,8 @@ usage. They are not ordinary unit tests.
 | [Feature guide](docs/FEATURE_GUIDE.md) | Current behavior, source access, tools, recovery, and usage controls. |
 | [Modular workspace design](docs/superpowers/specs/2026-10-05-modular-workspace-design.md) | Product decisions, architecture, and current implementation boundaries. |
 | [Validation evidence](docs/testing/2026-10-05-modular-workspace.md) | Reviewed commits, test results, screenshots, and open acceptance gates. |
-| [Engineering conventions](agents.md) | Stack, commands, browser/server boundaries, and contribution rules. |
+| [Continuous integration](docs/testing/ci.md) | Automated CI jobs, required checks, and local reproduction commands. |
+| [Engineering conventions](AGENTS.md) | Stack, commands, browser/server boundaries, and contribution rules. |
 | [Design system](design.md) | SciSpark's visual and interaction conventions. |
 
 When contributing, preserve source provenance, profile isolation, durable progress,
