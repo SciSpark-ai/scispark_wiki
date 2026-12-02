@@ -182,6 +182,17 @@ provider keys are not returned to the browser.
 
 Choose an API provider (**Anthropic**, **OpenAI**, **Google Gemini**, or **OpenRouter**) or a supported local subscription engine (**Claude Code** or **Codex** CLI). Tools inherit your selected models unless you configure an override. SciSpark does not silently switch providers or fall back from subscription usage to API billing. Subscription engines use their account limits; dollar costs are not reported for those calls.
 
+### Local CLI compatibility
+
+SciSpark uses a minimum-version policy for local subscription CLIs (older versions fail closed rather than running against unsupported flags or event formats):
+
+| Engine | Minimum version | Sign-in requirement | Isolated binary override |
+|---|---|---|---|
+| **Codex CLI** | `>= 0.146.0` | Subscription login via `codex login` (ChatGPT) | `SCISPARK_CODEX_PATH` |
+| **Claude Code CLI** | `>= 2.1.210` | Subscription login via `claude auth login` | `SCISPARK_CLAUDE_PATH` |
+
+Set `SCISPARK_CODEX_PATH` or `SCISPARK_CLAUDE_PATH` to an absolute executable path when starting the server if you want SciSpark to use a pinned CLI binary without changing your global install. Local CLI runs inherit only an explicit allowlist of proxy, certificate, and CLI config variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`) and never inherit API keys or shell hooks.
+
 Local storage does not mean all computation is offline. Your selected scholarly sources and model providers receive the requests and context needed for the work you run. Feed and search support **arXiv**, **OpenAlex**, **Semantic Scholar**, and **PubMed**; full-text resolution adds **Unpaywall**, **Europe PMC**, and supported open-access scholarly publisher hosts through a sandboxed reader relay. Individual tools can have additional connection requirements.
 
 ## Current status
